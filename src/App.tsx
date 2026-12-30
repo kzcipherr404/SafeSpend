@@ -3,6 +3,7 @@ import { accountBalanceNgwee, spendingNgwee } from './data/calculations'
 import { type AccountName, type AccountRecord, type BudgetRecord, type PlanningSettingsRecord, type RecurringBillRecord, type SavingsGoalRecord, type TransactionKind, type TransactionRecord } from './data/database'
 import { formatNgwee, ngweeToInputString, parseMoneyToNgwee } from './data/money'
 import { calculateSafeToSpendToday } from './data/safeSpend'
+import { feesByProvider, feesByTransactionType, projectGoalDate, sixMonthKeys, spendingByCategory, spendingTrend } from './data/reports'
 import { repository, type SecurityStatus } from './data/repository'
 import { minimumPassphraseLength, minimumPbkdf2Iterations } from './data/crypto'
 import { SmsImport } from './SmsImport'
@@ -169,7 +170,7 @@ function App() {
         <div className="content-wrap">
           <div className="page-heading"><div><div className="eyebrow">YOUR FINANCES, IN FOCUS</div><h1>{activePage}</h1></div>{activePage !== 'Settings' && <button className="primary-button" onClick={openNewTransaction}><span aria-hidden="true">＋</span> Add transaction</button>}</div>
           {error && <div role="alert" className="notice error-notice">{error}</div>}
-          {activePage === 'Home' ? <HomePage accounts={accounts} transactions={transactions} balance={balance} income={income} spending={spending} safeSpend={safeSpend} onOpenBudgets={() => setActivePage('Budgets')} onAdd={openNewTransaction} /> : activePage === 'Transactions' ? <TransactionsPage accounts={accounts} transactions={transactions} onAdd={openNewTransaction} onEdit={editTransaction} onDelete={deleteTransaction} onImportSave={async (records) => { await repository.addTransactions(records); await refresh() }} onManual={openNewTransaction} /> : activePage === 'Settings' ? <SettingsPage accounts={accounts} transactions={transactions} onUpdate={async (id, name, amount) => { await repository.updateAccountOpeningBalance(id, name, amount); await refresh() }} onChangePassphrase={changePassphrase} onLock={lockNow} onWipe={wipeVault} /> : <PlanningPage accounts={accounts} budgets={budgets} bills={bills} goals={goals} planning={planning} transactions={transactions} onRefresh={refresh} />}
+          {activePage === 'Home' ? <HomePage accounts={accounts} transactions={transactions} balance={balance} income={income} spending={spending} goals={goals} safeSpend={safeSpend} onOpenBudgets={() => setActivePage('Budgets')} onAdd={openNewTransaction} /> : activePage === 'Transactions' ? <TransactionsPage accounts={accounts} transactions={transactions} onAdd={openNewTransaction} onEdit={editTransaction} onDelete={deleteTransaction} onImportSave={async (records) => { await repository.addTransactions(records); await refresh() }} onManual={openNewTransaction} /> : activePage === 'Settings' ? <SettingsPage accounts={accounts} transactions={transactions} onUpdate={async (id, name, amount) => { await repository.updateAccountOpeningBalance(id, name, amount); await refresh() }} onChangePassphrase={changePassphrase} onLock={lockNow} onWipe={wipeVault} /> : <PlanningPage accounts={accounts} budgets={budgets} bills={bills} goals={goals} planning={planning} transactions={transactions} onRefresh={refresh} />}
         </div>
       </main>
 
@@ -212,7 +213,7 @@ function NavButton({ page, activePage, onChoose, mobile = false, count }: { page
   return <button className={`${mobile ? 'bottom-nav-item' : 'nav-item'} ${activePage === page.name ? 'active' : ''}`} onClick={() => onChoose(page.name)} aria-current={activePage === page.name ? 'page' : undefined}>{!mobile && <span className="nav-icon" aria-hidden="true">{page.icon}</span>}{mobile && <span aria-hidden="true">{page.icon}</span>}{page.name}{count !== undefined && !mobile && <span className="nav-count">{count}</span>}</button>
 }
 
-function HomePage({ accounts, transactions, balance, income, spending, safeSpend, onOpenBudgets, onAdd }: { accounts: AccountRecord[]; transactions: TransactionRecord[]; balance: number; income: number; spending: number; safeSpend: ReturnType<typeof calculateSafeToSpendToday>; onOpenBudgets: () => void; onAdd: () => void }) {
+function HomePage({ accounts, transactions, balance, income, spending, goals, safeSpend, onOpenBudgets, onAdd }: { accounts: AccountRecord[]; transactions: TransactionRecord[]; balance: number; income: number; spending: number; goals: SavingsGoalRecord[]; safeSpend: ReturnType<typeof calculateSafeToSpendToday>; onOpenBudgets: () => void; onAdd: () => void }) {
   const [showBreakdown, setShowBreakdown] = useState(false)
   const recent = transactions.slice(0, 4)
   return <>
@@ -224,11 +225,48 @@ function HomePage({ accounts, transactions, balance, income, spending, safeSpend
       <article className="summary-card"><div className="card-label">INCOME THIS MONTH</div><div className="amount">{formatNgwee(income)}</div><div className="card-note"><span className="trend-icon">↗</span> Income recorded this month</div><div className="mini-bars" aria-hidden="true">{Array.from({ length: 12 }, (_, index) => <i key={index} />)}</div></article>
       <article className="summary-card"><div className="card-label">SPENT THIS MONTH</div><div className="amount">{formatNgwee(spending)}</div><div className="card-note"><span className="muted-dot" /> Includes transaction fees</div><div className="mini-bars spent-bars" aria-hidden="true">{Array.from({ length: 12 }, (_, index) => <i key={index} />)}</div></article>
     </section>
+    <HomeReports accounts={accounts} transactions={transactions} goals={goals} />
     <section className="account-strip"><div className="panel-heading"><div><div className="eyebrow">YOUR WALLETS</div><h3>Accounts</h3></div><span className="account-count">{accounts.length} accounts</span></div><div className="account-cards">{accounts.map((account) => <article className="account-card" key={account.id}><span className="account-initial">{account.name === 'Airtel Money' ? 'A' : account.name === 'MTN MoMo' ? 'M' : account.name === 'Zamtel' ? 'Z' : account.name === 'Cash' ? 'K' : 'B'}</span><div><div className="account-name">{account.name}</div><div className="account-amount">{formatNgwee(accountBalanceNgwee(account, transactions))}</div></div></article>)}</div></section>
     <div className="section-grid"><section className="panel budgets-panel"><div className="panel-heading"><div><div className="eyebrow">KEEPING ON TRACK</div><h3>Budget overview</h3></div><button className="text-button" onClick={onOpenBudgets}>View budgets <span aria-hidden="true">→</span></button></div><div className="budget-empty"><div className="empty-illustration" aria-hidden="true"><span>◌</span><i>＋</i></div><h4>Your plan starts here</h4><p>Create a budget to give every kwacha a purpose.</p><button className="secondary-button" onClick={onOpenBudgets}>Set up a budget <span aria-hidden="true">→</span></button></div></section>
       <section className="panel activity-panel"><div className="panel-heading"><div><div className="eyebrow">THE LATEST</div><h3>Recent activity</h3></div><button className="text-button" onClick={onAdd}>Add one <span aria-hidden="true">＋</span></button></div>{recent.length ? <div className="home-recent">{recent.map((item) => <TransactionRow key={item.id} item={item} accounts={accounts} compact />)}</div> : <div className="activity-empty"><div className="activity-icon" aria-hidden="true">↕</div><p>No transactions yet</p><span>Your recent activity will show up here.</span></div>}</section></div>
     <footer className="home-footer"><span><span className="privacy-dot" /> Private by design</span><span>Every kwacha counts.</span></footer>
   </>
+}
+
+function HomeReports({ accounts, transactions, goals }: { accounts: AccountRecord[]; transactions: TransactionRecord[]; goals: SavingsGoalRecord[] }) {
+  const currentMonth = localToday().slice(0, 7)
+  const months = sixMonthKeys(currentMonth)
+  const categorySpend = spendingByCategory(transactions, currentMonth)
+  const trend = spendingTrend(transactions, months)
+  const providers = feesByProvider(transactions, (id) => accounts.find((item) => item.id === id)?.name ?? 'Other account')
+  const feeTypes = feesByTransactionType(transactions)
+  const totalFees = transactions.reduce((sum, item) => sum + item.feeNgwee, 0)
+  const expenseCategories = [...new Set(transactions.filter((item) => item.kind === 'expense').map((item) => item.category))].sort()
+  const [goalId, setGoalId] = useState(String(goals[0]?.id ?? ''))
+  const [category, setCategory] = useState(expenseCategories[0] ?? '')
+  const [cutPercent, setCutPercent] = useState(20)
+  const selectedGoal = goals.find((item) => String(item.id) === goalId) ?? goals[0]
+  const selectedCategory = category || expenseCategories[0] || ''
+  const categorySixMonthTotal = months.reduce((sum, month) => sum + (spendingByCategory(transactions, month).find((item) => item.label === selectedCategory)?.amountNgwee ?? 0), 0)
+  const averageCategorySpend = Math.floor(categorySixMonthTotal / 6)
+  const projection = selectedGoal ? projectGoalDate({ targetNgwee: selectedGoal.targetNgwee, savedNgwee: selectedGoal.savedNgwee, monthlySetAsideNgwee: selectedGoal.setAsideNgwee, categoryMonthlySpendNgwee: averageCategorySpend, cutPercent, today: localToday() }) : null
+  const highestCategory = Math.max(1, ...categorySpend.map((item) => item.amountNgwee))
+  const highestMonth = Math.max(1, ...trend.map((item) => item.amountNgwee))
+  const monthName = (value: string) => { const [year, month] = value.split('-').map(Number); return new Date(Date.UTC(year, month - 1, 1)).toLocaleDateString('en-ZM', { month: 'short', timeZone: 'UTC' }) }
+  const dateLabel = (value: string) => new Date(`${value}T12:00:00`).toLocaleDateString('en-ZM', { day: 'numeric', month: 'long', year: 'numeric' })
+  return <section className="home-reports" aria-label="Spending reports">
+    <div className="report-heading"><div><div className="eyebrow">SPENDING INSIGHTS</div><h2>Where it goes</h2></div><span>From your encrypted records</span></div>
+    <div className="report-grid">
+      <section className="panel report-card"><div className="report-card-heading"><div><h3>Monthly spending by category</h3><p>{new Date(`${currentMonth}-01T12:00:00`).toLocaleDateString('en-ZM', { month: 'long', year: 'numeric' })}</p></div></div>{categorySpend.length ? <div className="report-bars">{categorySpend.map((item) => <div className="report-bar-row" key={item.label}><div><span>{item.label}</span><strong>{formatNgwee(item.amountNgwee)}</strong></div><div className="report-track"><i style={{ width: `${Math.max(3, Math.round(item.amountNgwee * 100 / highestCategory))}%` }} /></div></div>)}</div> : <div className="report-empty"><strong>No spending recorded this month</strong><span>Add an expense to see how your spending is split by category.</span></div>}</section>
+      <section className="panel report-card"><div className="report-card-heading"><div><h3>Six-month spending trend</h3><p>Expenses and fees, month by month</p></div></div>{trend.some((item) => item.amountNgwee > 0) ? <div className="trend-list">{trend.map((item) => <div className="trend-row" key={item.month}><span className="trend-month">{monthName(item.month)}</span><div className="report-track"><i style={{ width: `${Math.max(item.amountNgwee ? 3 : 0, Math.round(item.amountNgwee * 100 / highestMonth))}%` }} /></div><strong>{formatNgwee(item.amountNgwee)}</strong></div>)}</div> : <div className="report-empty"><strong>Your six-month trend starts with a transaction</strong><span>Expenses and fees will appear here as you record activity.</span></div>}</section>
+      <section className="panel report-card fee-report"><div className="report-card-heading"><div><h3>Fee leak</h3><p>All recorded fees · total {formatNgwee(totalFees)}</p></div></div>{totalFees > 0 ? <div className="fee-breakdowns"><FeeBreakdown title="By provider" groups={providers} /><FeeBreakdown title="By transaction type" groups={feeTypes} /></div> : <div className="report-empty"><strong>No fees recorded</strong><span>Fees from income, expenses, and transfers will be grouped here.</span></div>}</section>
+      <section className="panel report-card what-if-card"><div className="report-card-heading"><div><h3>What if I cut spending?</h3><p>Estimate when a savings goal could be reached.</p></div></div>{goals.length && expenseCategories.length ? <div className="what-if-controls"><label className="form-field"><span>Savings goal</span><select value={selectedGoal?.id ?? ''} onChange={(event) => setGoalId(event.target.value)}>{goals.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label><label className="form-field"><span>Category to reduce</span><select value={selectedCategory} onChange={(event) => setCategory(event.target.value)}>{expenseCategories.map((item) => <option key={item}>{item}</option>)}</select></label><label className="cut-slider"><span>Cut <strong>{cutPercent}%</strong> of the six-month average ({formatNgwee(averageCategorySpend)} per month)</span><input aria-label="Category spending reduction percent" type="range" min="0" max="100" step="5" value={cutPercent} onChange={(event) => setCutPercent(Number(event.target.value))} /></label>{projection ? <div className="projection-result"><span>{projection.months === 0 ? 'Goal already reached' : 'Estimated goal date'}</span><strong>{dateLabel(projection.date)}</strong><small>Includes {formatNgwee(selectedGoal?.setAsideNgwee ?? 0)} currently set aside each period plus the estimated category cut.</small></div> : <div className="projection-empty">No monthly savings are set yet. Increase the cut or add an amount set aside to estimate a goal date.</div>}</div> : <div className="report-empty"><strong>{goals.length ? 'Add an expense category first' : 'Add a savings goal to try a what-if'}</strong><span>{goals.length ? 'Record an expense so there is a category to adjust.' : 'Create a goal in Budgets, then compare a spending cut with your target.'}</span></div>}</section>
+    </div>
+  </section>
+}
+
+function FeeBreakdown({ title, groups }: { title: string; groups: { label: string; amountNgwee: number }[] }) {
+  return <div className="fee-group"><h4>{title}</h4>{groups.length ? groups.map((item) => <div className="fee-row" key={item.label}><span>{item.label}</span><strong>{formatNgwee(item.amountNgwee)}</strong></div>) : <p>No recorded fees</p>}</div>
 }
 
 function TransactionsPage({ accounts, transactions, onAdd, onEdit, onDelete, onImportSave, onManual }: { accounts: AccountRecord[]; transactions: TransactionRecord[]; onAdd: () => void; onEdit: (item: TransactionRecord) => void; onDelete: (id: number) => void; onImportSave: (records: TransactionRecord[]) => Promise<void>; onManual: () => void }) {
