@@ -15,9 +15,9 @@ const config: UserConfig & { test: { environment: string; setupFiles: string[]; 
       registerType: 'prompt',
       includeAssets: ['favicon.svg', 'app-icon-192.svg', 'app-icon-512.svg', 'app-icon-maskable.svg'],
       manifest: {
-        name: 'Budget Tracker Zambia',
-        short_name: 'Budget',
-        description: 'A private, offline-first budget tracker for Zambia.',
+        name: 'Budgetwise',
+        short_name: 'Budgetwise',
+        description: 'A private, offline-first money budget app for Zambia.',
         theme_color: '#f7f8f5',
         background_color: '#f7f8f5',
         display: 'standalone',

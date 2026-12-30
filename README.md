@@ -1,6 +1,6 @@
-# Budget Tracker
+# Budgetwise
 
-A private, offline-first budget PWA for Zambia (ZMW). It includes five account wallets (Airtel Money, MTN MoMo, Zamtel, Cash, and Bank), opening balances, income / expense / transfer tracking, and local transaction search and filters.
+A private, offline-first budget app for Zambia (ZMW). It includes five account wallets (Airtel Money, MTN MoMo, Zamtel, Cash, and Bank), opening balances, income / expense / transfer tracking, and local transaction search and filters.
 
 ## Local development
 

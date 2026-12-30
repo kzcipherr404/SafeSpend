@@ -1,4 +1,4 @@
-# Budget Tracker project rules
+# Budgetwise project rules
 
 - Build a private, offline-first mobile money budget PWA for Zambia. Currency is ZMW.
 - Use React, strict TypeScript, Vite, Tailwind CSS, Dexie (IndexedDB), vite-plugin-pwa, and Vitest.

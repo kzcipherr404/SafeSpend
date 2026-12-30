@@ -59,7 +59,7 @@ function base64ByteLength(value: unknown): number | null {
 }
 
 function validateBackupShape(value: unknown): asserts value is EncryptedBackup {
-  if (!value || typeof value !== 'object') throw new Error('This is not a Budget Tracker backup file.')
+  if (!value || typeof value !== 'object') throw new Error('This is not a Budgetwise backup file.')
   const backup = value as Partial<EncryptedBackup>
   const vault = backup.vault
   if (backup.format !== 'budget-tracker-encrypted-backup' || backup.version !== 1 || typeof backup.createdAt !== 'string' || !Number.isFinite(Date.parse(backup.createdAt)) || !vault || vault.id !== 'main' || vault.version !== 1 || !Number.isSafeInteger(vault.iterations) || vault.iterations < 600_000 || vault.iterations > 10_000_000 || base64ByteLength(vault.salt) !== 16 || base64ByteLength(vault.wrappedIv) !== 12 || base64ByteLength(vault.wrappedKey) !== 48) {

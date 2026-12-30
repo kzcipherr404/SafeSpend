@@ -34,7 +34,7 @@ function App() {
   const [vaultUnlocked, setVaultUnlocked] = useState(false)
   const [formOpen, setFormOpen] = useState(false)
   const [editing, setEditing] = useState<TransactionRecord | null>(null)
-  const updatePrompt = needRefresh ? <aside className="update-prompt" role="status"><span>A new version of Budget Tracker is ready.</span><button className="primary-button" onClick={() => { void updateServiceWorker(true) }}>Update now</button><button className="update-dismiss" onClick={() => setNeedRefresh(false)}>Later</button></aside> : null
+  const updatePrompt = needRefresh ? <aside className="update-prompt" role="status"><span>A new version of Budgetwise is ready.</span><button className="primary-button" onClick={() => { void updateServiceWorker(true) }}>Update now</button><button className="update-dismiss" onClick={() => setNeedRefresh(false)}>Later</button></aside> : null
 
   const refresh = useCallback(async () => {
     const [nextAccounts, nextTransactions, nextBudgets, nextBills, nextGoals, nextPlanning] = await Promise.all([
@@ -318,7 +318,7 @@ function SecuritySettings({ onChangePassphrase, onLock, onWipe, onRestoreBackup 
       const blobUrl = URL.createObjectURL(new Blob([JSON.stringify(backup)], { type: 'application/json' }))
       const link = document.createElement('a')
       link.href = blobUrl
-      link.download = `budget-tracker-backup-${new Date().toISOString().slice(0, 10)}.json`
+      link.download = `budgetwise-backup-${new Date().toISOString().slice(0, 10)}.json`
       document.body.append(link)
       link.click()
       link.remove()
@@ -335,7 +335,7 @@ function SecuritySettings({ onChangePassphrase, onLock, onWipe, onRestoreBackup 
       setPendingBackup({ name: file.name, value })
       setBackupPassphrase('')
       setBackupMessage('Enter the passphrase used when this backup was created. The backup will be checked before any data is replaced.')
-    } catch { setBackupMessage('That file is not a readable Budget Tracker backup.') }
+    } catch { setBackupMessage('That file is not a readable Budgetwise backup.') }
   }
   const restoreBackup = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()

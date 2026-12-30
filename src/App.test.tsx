@@ -36,7 +36,7 @@ async function createVault(user: ReturnType<typeof userEvent.setup>) {
   await screen.findByRole('heading', { name: 'Home' })
 }
 
-describe('Budget Tracker shell', () => {
+describe('Budgetwise shell', () => {
   it('loads the five local accounts and ZMW overview', async () => {
     const user = userEvent.setup()
     render(<App />)
