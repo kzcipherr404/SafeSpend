@@ -4,6 +4,7 @@ import { type AccountName, type AccountRecord, type TransactionKind, type Transa
 import { formatNgwee, ngweeToInputString, parseMoneyToNgwee } from './data/money'
 import { repository, type SecurityStatus } from './data/repository'
 import { minimumPassphraseLength, minimumPbkdf2Iterations } from './data/crypto'
+import { SmsImport } from './SmsImport'
 
 type Page = 'Home' | 'Transactions' | 'Budgets' | 'Settings'
 const pages: { name: Page; icon: string }[] = [
@@ -148,7 +149,7 @@ function App() {
         <div className="content-wrap">
           <div className="page-heading"><div><div className="eyebrow">YOUR FINANCES, IN FOCUS</div><h1>{activePage}</h1></div>{activePage !== 'Settings' && <button className="primary-button" onClick={openNewTransaction}><span aria-hidden="true">＋</span> Add transaction</button>}</div>
           {error && <div role="alert" className="notice error-notice">{error}</div>}
-          {activePage === 'Home' ? <HomePage accounts={accounts} transactions={transactions} balance={balance} income={income} spending={spending} onOpenBudgets={() => setActivePage('Budgets')} onAdd={openNewTransaction} /> : activePage === 'Transactions' ? <TransactionsPage accounts={accounts} transactions={transactions} onAdd={openNewTransaction} onEdit={editTransaction} onDelete={deleteTransaction} /> : activePage === 'Settings' ? <SettingsPage accounts={accounts} transactions={transactions} onUpdate={async (id, name, amount) => { await repository.updateAccountOpeningBalance(id, name, amount); await refresh() }} onChangePassphrase={changePassphrase} onLock={lockNow} onWipe={wipeVault} /> : <EmptyPage />}
+          {activePage === 'Home' ? <HomePage accounts={accounts} transactions={transactions} balance={balance} income={income} spending={spending} onOpenBudgets={() => setActivePage('Budgets')} onAdd={openNewTransaction} /> : activePage === 'Transactions' ? <TransactionsPage accounts={accounts} transactions={transactions} onAdd={openNewTransaction} onEdit={editTransaction} onDelete={deleteTransaction} onImportSave={async (records) => { await repository.addTransactions(records); await refresh() }} onManual={openNewTransaction} /> : activePage === 'Settings' ? <SettingsPage accounts={accounts} transactions={transactions} onUpdate={async (id, name, amount) => { await repository.updateAccountOpeningBalance(id, name, amount); await refresh() }} onChangePassphrase={changePassphrase} onLock={lockNow} onWipe={wipeVault} /> : <EmptyPage />}
         </div>
       </main>
 
@@ -207,19 +208,21 @@ function HomePage({ accounts, transactions, balance, income, spending, onOpenBud
   </>
 }
 
-function TransactionsPage({ accounts, transactions, onAdd, onEdit, onDelete }: { accounts: AccountRecord[]; transactions: TransactionRecord[]; onAdd: () => void; onEdit: (item: TransactionRecord) => void; onDelete: (id: number) => void }) {
+function TransactionsPage({ accounts, transactions, onAdd, onEdit, onDelete, onImportSave, onManual }: { accounts: AccountRecord[]; transactions: TransactionRecord[]; onAdd: () => void; onEdit: (item: TransactionRecord) => void; onDelete: (id: number) => void; onImportSave: (records: TransactionRecord[]) => Promise<void>; onManual: () => void }) {
   const [query, setQuery] = useState('')
   const [month, setMonth] = useState('')
   const [accountId, setAccountId] = useState('')
   const [category, setCategory] = useState('')
+  const [smsOpen, setSmsOpen] = useState(false)
   const accountName = (id: number) => accounts.find((account) => account.id === id)?.name ?? 'Account'
   const categoriesInUse = useMemo(() => [...new Set(transactions.map((item) => item.category))].sort(), [transactions])
   const filtered = transactions.filter((item) => {
     const text = `${item.payee} ${item.note} ${item.category} ${accountName(item.accountId)} ${item.toAccountId ? accountName(item.toAccountId) : ''}`.toLowerCase()
     return (!query || text.includes(query.toLowerCase())) && (!month || item.occurredAt.startsWith(month)) && (!accountId || String(item.accountId) === accountId || String(item.toAccountId) === accountId) && (!category || item.category === category)
   })
+  if (smsOpen) return <SmsImport accounts={accounts} transactions={transactions} onCancel={() => setSmsOpen(false)} onSave={async (records) => { await onImportSave(records); setSmsOpen(false) }} onManual={onManual} />
   return <section className="transactions-page"><div className="transaction-toolbar"><label className="search-field"><span aria-hidden="true">⌕</span><input aria-label="Search transactions" placeholder="Search payee, note or category" value={query} onChange={(event) => setQuery(event.target.value)} /></label><label className="filter-field"><span className="sr-only">Filter by month</span><input type="month" aria-label="Filter by month" value={month} onChange={(event) => setMonth(event.target.value)} /></label><label className="filter-field"><span className="sr-only">Filter by account</span><select aria-label="Filter by account" value={accountId} onChange={(event) => setAccountId(event.target.value)}><option value="">All accounts</option>{accounts.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label><label className="filter-field"><span className="sr-only">Filter by category</span><select aria-label="Filter by category" value={category} onChange={(event) => setCategory(event.target.value)}><option value="">All categories</option>{categoriesInUse.map((item) => <option key={item}>{item}</option>)}</select></label></div>
-    <div className="panel transaction-list"><div className="list-heading"><div><div className="eyebrow">YOUR ACTIVITY</div><h3>Transactions <span>{filtered.length}</span></h3></div><button className="primary-button desktop-add" onClick={onAdd}><span aria-hidden="true">＋</span> Add transaction</button></div>{filtered.length ? <div>{filtered.map((item) => <TransactionRow key={item.id} item={item} accounts={accounts} onEdit={onEdit} onDelete={onDelete} />)}</div> : <div className="list-empty"><div className="activity-icon" aria-hidden="true">⌕</div><h3>{transactions.length ? 'No matching transactions' : 'Nothing here yet'}</h3><p>{transactions.length ? 'Try changing your search or filters.' : 'Add your first income, expense or transfer.'}</p>{!transactions.length && <button className="secondary-button" onClick={onAdd}>Add transaction <span aria-hidden="true">＋</span></button>}</div>}</div>
+    <div className="panel transaction-list"><div className="list-heading"><div><div className="eyebrow">YOUR ACTIVITY</div><h3>Transactions <span>{filtered.length}</span></h3></div><div className="transaction-actions"><button className="secondary-button sms-open-button" onClick={() => setSmsOpen(true)}>Paste SMS</button><button className="primary-button desktop-add" onClick={onAdd}><span aria-hidden="true">＋</span> Add transaction</button></div></div>{filtered.length ? <div>{filtered.map((item) => <TransactionRow key={item.id} item={item} accounts={accounts} onEdit={onEdit} onDelete={onDelete} />)}</div> : <div className="list-empty"><div className="activity-icon" aria-hidden="true">⌕</div><h3>{transactions.length ? 'No matching transactions' : 'Nothing here yet'}</h3><p>{transactions.length ? 'Try changing your search or filters.' : 'Add your first income, expense or transfer.'}</p>{!transactions.length && <button className="secondary-button" onClick={onAdd}>Add transaction <span aria-hidden="true">＋</span></button>}</div>}</div>
   </section>
 }
 
@@ -284,7 +287,7 @@ function TransactionForm({ accounts, initial, onClose, onSave }: { accounts: Acc
     const feeNgwee = parseMoneyToNgwee(fee)
     if (amountNgwee === null || amountNgwee <= 0 || feeNgwee === null) { setFormError('Enter an amount above K 0.00 and a fee with up to two decimals.'); return }
     if (kind === 'transfer' && accountId === toAccountId) { setFormError('Choose a different receiving account.'); return }
-    const item: TransactionRecord = { ...(initial?.id === undefined ? {} : { id: initial.id }), amountNgwee, feeNgwee, kind, category: kind === 'transfer' ? 'Transfer' : category, accountId: Number(accountId), ...(kind === 'transfer' ? { toAccountId: Number(toAccountId) } : {}), payee: payee.trim(), note: note.trim(), occurredAt }
+    const item: TransactionRecord = { ...(initial?.id === undefined ? {} : { id: initial.id }), amountNgwee, feeNgwee, kind, category: kind === 'transfer' ? 'Transfer' : category, accountId: Number(accountId), ...(kind === 'transfer' ? { toAccountId: Number(toAccountId) } : {}), payee: payee.trim(), note: note.trim(), occurredAt, ...(initial?.externalId ? { externalId: initial.externalId } : {}), ...(initial?.reportedBalanceNgwee === undefined ? {} : { reportedBalanceNgwee: initial.reportedBalanceNgwee }) }
     setSaving(true)
     try { await onSave(item) } catch { setFormError('Could not save this transaction. Your existing data is unchanged.') } finally { setSaving(false) }
   }

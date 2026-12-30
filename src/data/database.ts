@@ -22,6 +22,8 @@ export interface TransactionRecord {
   payee: string
   note: string
   occurredAt: string
+  externalId?: string
+  reportedBalanceNgwee?: number
 }
 
 export interface BudgetRecord {

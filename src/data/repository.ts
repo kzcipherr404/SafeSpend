@@ -68,6 +68,8 @@ export const repository = {
       payee: record.payee ?? '',
       note: record.note ?? '',
       occurredAt: record.occurredAt ?? new Date().toISOString().slice(0, 10),
+      ...(record.externalId === undefined ? {} : { externalId: record.externalId }),
+      ...(record.reportedBalanceNgwee === undefined ? {} : { reportedBalanceNgwee: record.reportedBalanceNgwee }),
     })) as TransactionRecord[]
     const legacyBudgets = storedBudgets as unknown as BudgetRecord[]
     const accounts = legacyAccounts.length ? legacyAccounts : ACCOUNT_NAMES.map((name, index) => ({ id: index + 1, name, openingBalanceNgwee: 0 }))
@@ -149,6 +151,13 @@ export const repository = {
     requireUnlocked()
     validateTransaction(record)
     return database.transactions.add(await seal(record))
+  },
+
+  async addTransactions(records: TransactionRecord[]): Promise<void> {
+    requireUnlocked()
+    records.forEach(validateTransaction)
+    const encrypted = await Promise.all(records.map((record) => seal(record)))
+    await database.transactions.bulkAdd(encrypted)
   },
 
   async updateTransaction(id: number, record: TransactionRecord): Promise<number | undefined> {
