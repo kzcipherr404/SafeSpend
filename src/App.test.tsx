@@ -53,4 +53,18 @@ describe('Budgetwise shell', () => {
     expect(screen.getByRole('dialog')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Expense' })).toHaveClass('selected')
   })
+
+  it('lets the user switch between saved light and dark appearance', async () => {
+    const user = userEvent.setup()
+    render(<App />)
+    await createVault(user)
+    await user.click(screen.getAllByRole('button', { name: 'Settings' })[0])
+    expect(screen.getByRole('heading', { name: 'Appearance' })).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Dark' }))
+    expect(document.documentElement).toHaveAttribute('data-theme', 'dark')
+    expect(window.localStorage.getItem('budgetwise-theme')).toBe('dark')
+    await user.click(screen.getByRole('button', { name: 'Light' }))
+    expect(document.documentElement).toHaveAttribute('data-theme', 'light')
+    expect(window.localStorage.getItem('budgetwise-theme')).toBe('light')
+  })
 })

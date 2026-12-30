@@ -10,6 +10,8 @@ import { minimumPassphraseLength, minimumPbkdf2Iterations } from './data/crypto'
 import { SmsImport } from './SmsImport'
 
 type Page = 'Home' | 'Transactions' | 'Budgets' | 'Settings'
+type Theme = 'light' | 'dark'
+const THEME_STORAGE_KEY = 'budgetwise-theme'
 const pages: { name: Page; icon: string }[] = [
   { name: 'Home', icon: '⌂' }, { name: 'Transactions', icon: '↕' }, { name: 'Budgets', icon: '▤' }, { name: 'Settings', icon: '⚙' },
 ]
@@ -21,6 +23,7 @@ const localToday = () => {
 
 function App() {
   const { needRefresh: [needRefresh, setNeedRefresh], updateServiceWorker } = useRegisterSW()
+  const [theme, setTheme] = useState<Theme>(() => window.localStorage.getItem(THEME_STORAGE_KEY) === 'dark' ? 'dark' : 'light')
   const [activePage, setActivePage] = useState<Page>('Home')
   const [accounts, setAccounts] = useState<AccountRecord[]>([])
   const [transactions, setTransactions] = useState<TransactionRecord[]>([])
@@ -35,6 +38,11 @@ function App() {
   const [formOpen, setFormOpen] = useState(false)
   const [editing, setEditing] = useState<TransactionRecord | null>(null)
   const updatePrompt = needRefresh ? <aside className="update-prompt" role="status"><span>A new version of Budgetwise is ready.</span><button className="primary-button" onClick={() => { void updateServiceWorker(true) }}>Update now</button><button className="update-dismiss" onClick={() => setNeedRefresh(false)}>Later</button></aside> : null
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme
+    window.localStorage.setItem(THEME_STORAGE_KEY, theme)
+  }, [theme])
 
   const refresh = useCallback(async () => {
     const [nextAccounts, nextTransactions, nextBudgets, nextBills, nextGoals, nextPlanning] = await Promise.all([
@@ -173,7 +181,7 @@ function App() {
         <div className="content-wrap">
           <div className="page-heading"><div><div className="eyebrow">YOUR FINANCES, IN FOCUS</div><h1>{activePage}</h1></div>{activePage !== 'Settings' && <button className="primary-button" onClick={openNewTransaction}><span aria-hidden="true">＋</span> Add transaction</button>}</div>
           {error && <div role="alert" className="notice error-notice">{error}</div>}
-          {activePage === 'Home' ? <HomePage accounts={accounts} transactions={transactions} balance={balance} income={income} spending={spending} goals={goals} safeSpend={safeSpend} onOpenBudgets={() => setActivePage('Budgets')} onAdd={openNewTransaction} /> : activePage === 'Transactions' ? <TransactionsPage accounts={accounts} transactions={transactions} onAdd={openNewTransaction} onEdit={editTransaction} onDelete={deleteTransaction} onImportSave={async (records) => { await repository.addTransactions(records); await refresh() }} onManual={openNewTransaction} /> : activePage === 'Settings' ? <SettingsPage accounts={accounts} transactions={transactions} onUpdate={async (id, name, amount) => { await repository.updateAccountOpeningBalance(id, name, amount); await refresh() }} onChangePassphrase={changePassphrase} onLock={lockNow} onWipe={wipeVault} onRestoreBackup={async (backup, passphrase) => { await repository.restoreBackup(backup, passphrase); lockNow() }} /> : <PlanningPage accounts={accounts} budgets={budgets} bills={bills} goals={goals} planning={planning} transactions={transactions} onRefresh={refresh} />}
+          {activePage === 'Home' ? <HomePage accounts={accounts} transactions={transactions} balance={balance} income={income} spending={spending} goals={goals} safeSpend={safeSpend} onOpenBudgets={() => setActivePage('Budgets')} onAdd={openNewTransaction} /> : activePage === 'Transactions' ? <TransactionsPage accounts={accounts} transactions={transactions} onAdd={openNewTransaction} onEdit={editTransaction} onDelete={deleteTransaction} onImportSave={async (records) => { await repository.addTransactions(records); await refresh() }} onManual={openNewTransaction} /> : activePage === 'Settings' ? <SettingsPage accounts={accounts} transactions={transactions} theme={theme} onThemeChange={setTheme} onUpdate={async (id, name, amount) => { await repository.updateAccountOpeningBalance(id, name, amount); await refresh() }} onChangePassphrase={changePassphrase} onLock={lockNow} onWipe={wipeVault} onRestoreBackup={async (backup, passphrase) => { await repository.restoreBackup(backup, passphrase); lockNow() }} /> : <PlanningPage accounts={accounts} budgets={budgets} bills={bills} goals={goals} planning={planning} transactions={transactions} onRefresh={refresh} />}
         </div>
       </main>
 
@@ -298,8 +306,8 @@ function TransactionRow({ item, accounts, compact = false, onEdit, onDelete }: {
   return <article className={`transaction-row ${compact ? 'compact' : ''}`}><span className={`transaction-kind-icon ${item.kind}`} aria-hidden="true">{item.kind === 'income' ? '↙' : item.kind === 'transfer' ? '⇄' : '↗'}</span><div className="transaction-description"><strong>{title}</strong><span>{item.kind === 'transfer' ? `${accountName(item.accountId)} → ${accountName(item.toAccountId ?? 0)}` : `${item.category} · ${accountName(item.accountId)}`}{item.feeNgwee > 0 ? ` · Fee ${formatNgwee(item.feeNgwee)}` : ''}</span>{!compact && item.note && <small>{item.note}</small>}</div><time dateTime={item.occurredAt}>{compact ? '' : item.occurredAt}</time><strong className={`transaction-amount ${item.kind}`}>{signedAmount}</strong>{!compact && <div className="row-actions"><button className="row-action" aria-label={`Edit ${title}`} onClick={() => onEdit?.(item)}>Edit</button><button className="row-action delete-action" aria-label={`Delete ${title}`} onClick={() => { if (item.id !== undefined && window.confirm('Delete this transaction?')) onDelete?.(item.id) }}>Delete</button></div>}</article>
 }
 
-function SettingsPage({ accounts, transactions, onUpdate, onChangePassphrase, onLock, onWipe, onRestoreBackup }: { accounts: AccountRecord[]; transactions: TransactionRecord[]; onUpdate: (id: number, name: AccountName, amount: number) => Promise<void>; onChangePassphrase: (passphrase: string) => Promise<void>; onLock: () => void; onWipe: () => Promise<void>; onRestoreBackup: (backup: unknown, passphrase: string) => Promise<void> }) {
-  return <section className="settings-page"><div className="settings-intro"><div className="eyebrow">WHERE YOUR MONEY LIVES</div><h2>Accounts</h2><p>Set each opening balance. New activity updates the current balance automatically.</p></div><div className="account-settings-list">{accounts.map((account) => <AccountSettings key={account.id} account={account} transactions={transactions} onUpdate={onUpdate} />)}</div><SecuritySettings onChangePassphrase={onChangePassphrase} onLock={onLock} onWipe={onWipe} onRestoreBackup={onRestoreBackup} /><div className="privacy-note"><span className="privacy-dot" /> All account and transaction data stays encrypted in this browser on this device.</div></section>
+function SettingsPage({ accounts, transactions, theme, onThemeChange, onUpdate, onChangePassphrase, onLock, onWipe, onRestoreBackup }: { accounts: AccountRecord[]; transactions: TransactionRecord[]; theme: Theme; onThemeChange: (theme: Theme) => void; onUpdate: (id: number, name: AccountName, amount: number) => Promise<void>; onChangePassphrase: (passphrase: string) => Promise<void>; onLock: () => void; onWipe: () => Promise<void>; onRestoreBackup: (backup: unknown, passphrase: string) => Promise<void> }) {
+  return <section className="settings-page"><section className="panel appearance-settings"><div><div className="eyebrow">MAKE IT YOURS</div><h2>Appearance</h2><p>Choose the colors you prefer. This setting stays on this device.</p></div><div className="theme-options" role="group" aria-label="Color theme"><button type="button" className={`theme-option ${theme === 'light' ? 'selected' : ''}`} aria-pressed={theme === 'light'} onClick={() => onThemeChange('light')}><span aria-hidden="true">☀</span>Light</button><button type="button" className={`theme-option ${theme === 'dark' ? 'selected' : ''}`} aria-pressed={theme === 'dark'} onClick={() => onThemeChange('dark')}><span aria-hidden="true">☾</span>Dark</button></div></section><div className="settings-intro"><div className="eyebrow">WHERE YOUR MONEY LIVES</div><h2>Accounts</h2><p>Set each opening balance. New activity updates the current balance automatically.</p></div><div className="account-settings-list">{accounts.map((account) => <AccountSettings key={account.id} account={account} transactions={transactions} onUpdate={onUpdate} />)}</div><SecuritySettings onChangePassphrase={onChangePassphrase} onLock={onLock} onWipe={onWipe} onRestoreBackup={onRestoreBackup} /><div className="privacy-note"><span className="privacy-dot" /> All account and transaction data stays encrypted in this browser on this device.</div></section>
 }
 
 function SecuritySettings({ onChangePassphrase, onLock, onWipe, onRestoreBackup }: { onChangePassphrase: (passphrase: string) => Promise<void>; onLock: () => void; onWipe: () => Promise<void>; onRestoreBackup: (backup: unknown, passphrase: string) => Promise<void> }) {
