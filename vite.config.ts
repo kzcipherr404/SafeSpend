@@ -1,12 +1,13 @@
-import { defineConfig } from 'vitest/config'
+import { defineConfig, type UserConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import { VitePWA } from 'vite-plugin-pwa'
 
-const repositoryName = process.env.GITHUB_REPOSITORY?.split('/')[1]
+const environment = (globalThis as typeof globalThis & { process?: { env?: Record<string, string | undefined> } }).process?.env ?? {}
+const repositoryName = environment.GITHUB_REPOSITORY?.split('/')[1]
 const isUserSite = repositoryName?.endsWith('.github.io') ?? false
-const base = process.env.GITHUB_ACTIONS && repositoryName && !isUserSite ? `/${repositoryName}/` : '/'
+const base = environment.GITHUB_ACTIONS && repositoryName && !isUserSite ? `/${repositoryName}/` : '/'
 
-export default defineConfig({
+const config: UserConfig & { test: { environment: string; setupFiles: string[]; css: boolean } } = {
   base,
   plugins: [
     react(),
@@ -30,4 +31,6 @@ export default defineConfig({
     setupFiles: ['./src/test/setup.ts'],
     css: true,
   },
-})
+}
+
+export default defineConfig(config)
