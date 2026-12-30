@@ -6,11 +6,19 @@ const environment = (globalThis as typeof globalThis & { process?: { env?: Recor
 const repositoryName = environment.GITHUB_REPOSITORY?.split('/')[1]
 const isUserSite = repositoryName?.endsWith('.github.io') ?? false
 const base = environment.GITHUB_ACTIONS && repositoryName && !isUserSite ? `/${repositoryName}/` : '/'
+const contentSecurityPolicy = "default-src 'self'; base-uri 'self'; object-src 'none'; script-src 'self'; script-src-attr 'none'; style-src 'self'; style-src-attr 'none'; img-src 'self'; font-src 'self'; connect-src 'self'; worker-src 'self'; manifest-src 'self'; form-action 'self'; frame-ancestors 'none'"
 
 const config: UserConfig & { test: { environment: string; setupFiles: string[]; css: boolean } } = {
   base,
   plugins: [
     react(),
+    {
+      name: 'budgetwise-production-csp',
+      apply: 'build',
+      transformIndexHtml(html) {
+        return html.replace('<head>', `<head>\n    <meta http-equiv="Content-Security-Policy" content="${contentSecurityPolicy.replace('; frame-ancestors \'none\'', '')}" />`)
+      },
+    },
     VitePWA({
       registerType: 'prompt',
       includeAssets: ['favicon.svg', 'app-icon-192.svg', 'app-icon-512.svg', 'app-icon-maskable.svg'],
@@ -30,6 +38,7 @@ const config: UserConfig & { test: { environment: string; setupFiles: string[]; 
       },
     }),
   ],
+  preview: { headers: { 'Content-Security-Policy': contentSecurityPolicy, 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' } },
   test: {
     environment: 'jsdom',
     setupFiles: ['./src/test/setup.ts'],

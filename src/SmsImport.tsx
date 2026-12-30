@@ -84,6 +84,7 @@ export function SmsImport({ accounts, transactions, onCancel, onSave, onManual }
   const update = (key: string, change: Partial<ImportRow>) => setRows((current) => current ? checkBalances(current.map((row) => row.key === key ? { ...row, ...change } : row), transactions) : null)
   const parse = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
+    if (input.length > 1_000_000) { setError('Paste a maximum of 1 MB of SMS text at a time.'); return }
     const parsed = parseSmsBatch(input)
     if (!parsed.length) { setError('Paste one or more messages first.'); return }
     setRows(makeRows(parsed, accounts, transactions))

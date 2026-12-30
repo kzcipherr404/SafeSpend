@@ -69,7 +69,7 @@ function validateBackupShape(value: unknown): asserts value is EncryptedBackup {
   if (!backup.records || typeof backup.records !== 'object') throw new Error('This backup is missing encrypted records.')
   for (const collection of collections) {
     const records = backup.records[collection]
-    if (!Array.isArray(records) || records.length > 100_000) throw new Error('This backup has an invalid record list.')
+    if (!Array.isArray(records) || records.length > 20_000) throw new Error('This backup has an invalid record list.')
     for (const record of records) {
       if (!record || typeof record !== 'object' || (record.id !== undefined && (!Number.isSafeInteger(record.id) || record.id < 1)) || Object.keys(record).some((key) => !['id', 'iv', 'ciphertext'].includes(key)) || base64ByteLength(record.iv) !== 12 || (base64ByteLength(record.ciphertext) ?? 0) < 16) {
         throw new Error('This backup contains an invalid encrypted record.')
@@ -192,7 +192,11 @@ export const repository = {
     const importedKey = await unwrapVaultKey(passphrase, backup.vault)
     const collections = Object.values(backup.records)
     try {
-      await Promise.all(collections.flatMap((records) => records.map((record) => decryptRecordWithKey(record, importedKey.key))))
+      for (const records of collections) {
+        for (let offset = 0; offset < records.length; offset += 50) {
+          await Promise.all(records.slice(offset, offset + 50).map((record) => decryptRecordWithKey(record, importedKey.key)))
+        }
+      }
     } catch {
       importedKey.rawKey.fill(0)
       throw new Error('This backup could not be verified. Nothing was replaced.')
