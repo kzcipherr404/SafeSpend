@@ -1,4 +1,5 @@
 import Dexie, { type EntityTable } from 'dexie'
+import type { EncryptedPayload, VaultMetadata } from './crypto'
 
 export const ACCOUNT_NAMES = ['Airtel Money', 'MTN MoMo', 'Zamtel', 'Cash', 'Bank'] as const
 export type AccountName = (typeof ACCOUNT_NAMES)[number]
@@ -30,10 +31,15 @@ export interface BudgetRecord {
   category: string
 }
 
+export interface StoredRecord extends EncryptedPayload {
+  id?: number
+}
+
 class BudgetDatabase extends Dexie {
-  accounts!: EntityTable<AccountRecord, 'id'>
-  transactions!: EntityTable<TransactionRecord, 'id'>
-  budgets!: EntityTable<BudgetRecord, 'id'>
+  accounts!: EntityTable<StoredRecord, 'id'>
+  transactions!: EntityTable<StoredRecord, 'id'>
+  budgets!: EntityTable<StoredRecord, 'id'>
+  vault!: EntityTable<VaultMetadata, 'id'>
 
   constructor() {
     super('budget-tracker-zambia')
@@ -45,24 +51,12 @@ class BudgetDatabase extends Dexie {
       accounts: '++id, &name',
       transactions: '++id, kind, category, accountId, toAccountId, occurredAt',
       budgets: '++id, category',
-    }).upgrade(async (transaction) => {
-      const accounts = transaction.table('accounts')
-      for (const name of ACCOUNT_NAMES) {
-        await accounts.add({ name, openingBalanceNgwee: 0 })
-      }
-      const cash = await accounts.where('name').equals('Cash').first() as AccountRecord
-      const oldTransactions = await transaction.table('transactions').toArray() as Array<Partial<TransactionRecord> & { id: number }>
-      for (const old of oldTransactions) {
-        await transaction.table('transactions').update(old.id, {
-          feeNgwee: 0,
-          accountId: cash.id,
-          payee: '',
-          kind: old.kind === 'income' ? 'income' : 'expense',
-          category: old.category ?? 'Other',
-          note: old.note ?? '',
-          occurredAt: old.occurredAt ?? new Date().toISOString().slice(0, 10),
-        })
-      }
+    })
+    this.version(3).stores({
+      accounts: '++id',
+      transactions: '++id',
+      budgets: '++id',
+      vault: '&id',
     })
   }
 }

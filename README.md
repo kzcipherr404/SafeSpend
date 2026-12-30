@@ -17,4 +17,6 @@ The GitHub Actions workflow builds with the repository name as Vite’s base pat
 
 ## Data boundary
 
-All IndexedDB reads and writes go through `src/data/repository.ts`. Amount fields use integer ngwee, and repository writes reject non-integer or unsafe values. Transfers move principal between wallets without adding spending; any attached fee reduces the source wallet and counts as spending. Existing starter transactions are upgraded into the Cash wallet when the database schema migrates.
+All IndexedDB reads and writes go through `src/data/repository.ts`. Financial records are encrypted as AES-GCM 256-bit ciphertext with a fresh IV per record. The random data key is wrapped by a PBKDF2-SHA-256 key using a random salt and 600,000 iterations. The passphrase and unwrapped key are never written to storage. Unlocking keeps the key in memory until manual lock or five minutes without activity.
+
+The first vault setup encrypts existing local starter records and seeds the five accounts if there are no accounts yet. Transfers move principal between wallets without adding spending; any attached fee reduces the source wallet and counts as spending. A forgotten passphrase cannot be recovered. Wiping the vault permanently removes records and the wrapped data key from this device.

@@ -2,7 +2,8 @@ import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react
 import { accountBalanceNgwee, spendingNgwee } from './data/calculations'
 import { type AccountName, type AccountRecord, type TransactionKind, type TransactionRecord } from './data/database'
 import { formatNgwee, ngweeToInputString, parseMoneyToNgwee } from './data/money'
-import { repository } from './data/repository'
+import { repository, type SecurityStatus } from './data/repository'
+import { minimumPassphraseLength, minimumPbkdf2Iterations } from './data/crypto'
 
 type Page = 'Home' | 'Transactions' | 'Budgets' | 'Settings'
 const pages: { name: Page; icon: string }[] = [
@@ -20,6 +21,8 @@ function App() {
   const [transactions, setTransactions] = useState<TransactionRecord[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
+  const [security, setSecurity] = useState<SecurityStatus | null>(null)
+  const [vaultUnlocked, setVaultUnlocked] = useState(false)
   const [formOpen, setFormOpen] = useState(false)
   const [editing, setEditing] = useState<TransactionRecord | null>(null)
 
@@ -31,15 +34,85 @@ function App() {
 
   useEffect(() => {
     let mounted = true
-    repository.initialize().then(async () => {
+    repository.initialize().then((status) => {
       if (!mounted) return
-      await refresh()
+      setSecurity(status)
       setLoading(false)
     }).catch(() => {
       if (mounted) { setError('Your local data could not be opened. Check this browser’s storage settings.'); setLoading(false) }
     })
     return () => { mounted = false }
   }, [refresh])
+
+  const lockNow = useCallback(() => {
+    repository.lock()
+    setVaultUnlocked(false)
+    setAccounts([])
+    setTransactions([])
+    setFormOpen(false)
+    setEditing(null)
+  }, [])
+
+  useEffect(() => {
+    if (!vaultUnlocked) return
+    const idleLimit = 5 * 60 * 1000
+    let lastActivity = Date.now()
+    let timer: number
+    const armTimer = (delay = idleLimit) => {
+      window.clearTimeout(timer)
+      timer = window.setTimeout(lockNow, delay)
+    }
+    const resetIdleTimer = () => { lastActivity = Date.now(); armTimer() }
+    const onVisibility = () => {
+      if (document.visibilityState !== 'visible') return
+      const remaining = idleLimit - (Date.now() - lastActivity)
+      if (remaining <= 0) lockNow()
+      else armTimer(remaining)
+    }
+    armTimer()
+    window.addEventListener('pointerdown', resetIdleTimer)
+    window.addEventListener('keydown', resetIdleTimer)
+    window.addEventListener('touchstart', resetIdleTimer)
+    window.addEventListener('scroll', resetIdleTimer)
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      window.clearTimeout(timer)
+      window.removeEventListener('pointerdown', resetIdleTimer)
+      window.removeEventListener('keydown', resetIdleTimer)
+      window.removeEventListener('touchstart', resetIdleTimer)
+      window.removeEventListener('scroll', resetIdleTimer)
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
+  }, [vaultUnlocked, lockNow])
+
+  const setupVault = async (passphrase: string) => {
+    await repository.setupVault(passphrase)
+    await refresh()
+    setSecurity({ hasVault: true, hasLegacyData: false })
+    setVaultUnlocked(true)
+  }
+  const unlockVault = async (passphrase: string) => {
+    await repository.unlock(passphrase)
+    try {
+      await refresh()
+      setVaultUnlocked(true)
+    } catch (unlockError) {
+      repository.lock()
+      throw unlockError
+    }
+  }
+  const changePassphrase = async (passphrase: string) => repository.changePassphrase(passphrase)
+  const wipeVault = async () => {
+    await repository.wipeAllData()
+    setAccounts([])
+    setTransactions([])
+    setVaultUnlocked(false)
+    setSecurity({ hasVault: false, hasLegacyData: false })
+  }
+
+  if (loading || !security) return <VaultLoading error={error} />
+  if (!security.hasVault) return <VaultGate mode="setup" hasLegacyData={security.hasLegacyData} onSubmit={setupVault} />
+  if (!vaultUnlocked) return <VaultGate mode="unlock" hasLegacyData={false} onSubmit={unlockVault} />
 
   const openNewTransaction = () => { setEditing(null); setFormOpen(true) }
   const saveTransaction = async (record: TransactionRecord) => {
@@ -75,7 +148,7 @@ function App() {
         <div className="content-wrap">
           <div className="page-heading"><div><div className="eyebrow">YOUR FINANCES, IN FOCUS</div><h1>{activePage}</h1></div>{activePage !== 'Settings' && <button className="primary-button" onClick={openNewTransaction}><span aria-hidden="true">＋</span> Add transaction</button>}</div>
           {error && <div role="alert" className="notice error-notice">{error}</div>}
-          {loading ? <section className="panel loading-panel" aria-live="polite">Opening your private money tracker…</section> : activePage === 'Home' ? <HomePage accounts={accounts} transactions={transactions} balance={balance} income={income} spending={spending} onOpenBudgets={() => setActivePage('Budgets')} onAdd={openNewTransaction} /> : activePage === 'Transactions' ? <TransactionsPage accounts={accounts} transactions={transactions} onAdd={openNewTransaction} onEdit={editTransaction} onDelete={deleteTransaction} /> : activePage === 'Settings' ? <SettingsPage accounts={accounts} transactions={transactions} onUpdate={async (id, name, amount) => { await repository.updateAccountOpeningBalance(id, name, amount); await refresh() }} /> : <EmptyPage />}
+          {activePage === 'Home' ? <HomePage accounts={accounts} transactions={transactions} balance={balance} income={income} spending={spending} onOpenBudgets={() => setActivePage('Budgets')} onAdd={openNewTransaction} /> : activePage === 'Transactions' ? <TransactionsPage accounts={accounts} transactions={transactions} onAdd={openNewTransaction} onEdit={editTransaction} onDelete={deleteTransaction} /> : activePage === 'Settings' ? <SettingsPage accounts={accounts} transactions={transactions} onUpdate={async (id, name, amount) => { await repository.updateAccountOpeningBalance(id, name, amount); await refresh() }} onChangePassphrase={changePassphrase} onLock={lockNow} onWipe={wipeVault} /> : <EmptyPage />}
         </div>
       </main>
 
@@ -83,6 +156,35 @@ function App() {
       {formOpen && <TransactionForm accounts={accounts} initial={editing} onClose={() => { setFormOpen(false); setEditing(null) }} onSave={saveTransaction} />}
     </div>
   )
+}
+
+function VaultLoading({ error }: { error: string }) {
+  return <main className="security-screen"><section className="vault-card"><span className="brand-mark">b.</span><h1>Private by design</h1><p>{error || 'Opening your local vault…'}</p></section></main>
+}
+
+function VaultGate({ mode, hasLegacyData, onSubmit }: { mode: 'setup' | 'unlock'; hasLegacyData: boolean; onSubmit: (passphrase: string) => Promise<void> }) {
+  const [passphrase, setPassphrase] = useState('')
+  const [confirmation, setConfirmation] = useState('')
+  const [formError, setFormError] = useState('')
+  const [working, setWorking] = useState(false)
+  const isSetup = mode === 'setup'
+  const submit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    if (passphrase.length < minimumPassphraseLength) { setFormError(`Use at least ${minimumPassphraseLength} characters for your passphrase.`); return }
+    if (isSetup && passphrase !== confirmation) { setFormError('Those passphrases do not match.'); return }
+    const secret = passphrase
+    setPassphrase('')
+    setConfirmation('')
+    setFormError('')
+    setWorking(true)
+    try { await onSubmit(secret) } catch (error) { setFormError(error instanceof Error ? error.message : 'Could not open the vault.') } finally { setWorking(false) }
+  }
+  return <main className="security-screen"><section className="vault-card"><div className="vault-brand"><span className="brand-mark">b.</span><span>budget<span className="brand-light">wise</span></span></div><div className="eyebrow">YOUR MONEY. YOUR DEVICE.</div><h1>{isSetup ? 'Create your private vault' : 'Unlock your vault'}</h1><p>{isSetup ? 'Your accounts and transactions will be encrypted on this device.' : 'Enter your passphrase to decrypt your local data.'}</p>
+    {isSetup && hasLegacyData && <div className="migration-notice">Existing local records will be encrypted with this passphrase.</div>}
+    <form onSubmit={submit}><label className="form-field"><span>Passphrase</span><input type="password" autoComplete="off" minLength={minimumPassphraseLength} required value={passphrase} onChange={(event) => setPassphrase(event.target.value)} /></label>{isSetup && <label className="form-field"><span>Confirm passphrase</span><input type="password" autoComplete="off" minLength={minimumPassphraseLength} required value={confirmation} onChange={(event) => setConfirmation(event.target.value)} /></label>}
+      {isSetup && <p className="recovery-warning"><strong>Keep this passphrase safe.</strong> If you forget it, your encrypted data cannot be recovered.</p>}
+      {formError && <p role="alert" className="form-error">{formError}</p>}<button className="primary-button vault-submit" disabled={working}>{working ? 'Working…' : isSetup ? 'Create vault' : 'Unlock'}</button>
+    </form><div className="vault-footer"><span className="privacy-dot" /> Encrypted locally with Web Crypto</div></section></main>
 }
 
 function NavButton({ page, activePage, onChoose, mobile = false, count }: { page: { name: Page; icon: string }; activePage: Page; onChoose: (page: Page) => void; mobile?: boolean; count?: number }) {
@@ -128,8 +230,33 @@ function TransactionRow({ item, accounts, compact = false, onEdit, onDelete }: {
   return <article className={`transaction-row ${compact ? 'compact' : ''}`}><span className={`transaction-kind-icon ${item.kind}`} aria-hidden="true">{item.kind === 'income' ? '↙' : item.kind === 'transfer' ? '⇄' : '↗'}</span><div className="transaction-description"><strong>{title}</strong><span>{item.kind === 'transfer' ? `${accountName(item.accountId)} → ${accountName(item.toAccountId ?? 0)}` : `${item.category} · ${accountName(item.accountId)}`}{item.feeNgwee > 0 ? ` · Fee ${formatNgwee(item.feeNgwee)}` : ''}</span>{!compact && item.note && <small>{item.note}</small>}</div><time dateTime={item.occurredAt}>{compact ? '' : item.occurredAt}</time><strong className={`transaction-amount ${item.kind}`}>{signedAmount}</strong>{!compact && <div className="row-actions"><button className="row-action" aria-label={`Edit ${title}`} onClick={() => onEdit?.(item)}>Edit</button><button className="row-action delete-action" aria-label={`Delete ${title}`} onClick={() => { if (item.id !== undefined && window.confirm('Delete this transaction?')) onDelete?.(item.id) }}>Delete</button></div>}</article>
 }
 
-function SettingsPage({ accounts, transactions, onUpdate }: { accounts: AccountRecord[]; transactions: TransactionRecord[]; onUpdate: (id: number, name: AccountName, amount: number) => Promise<void> }) {
-  return <section className="settings-page"><div className="settings-intro"><div className="eyebrow">WHERE YOUR MONEY LIVES</div><h2>Accounts</h2><p>Set each opening balance. New activity updates the current balance automatically.</p></div><div className="account-settings-list">{accounts.map((account) => <AccountSettings key={account.id} account={account} transactions={transactions} onUpdate={onUpdate} />)}</div><div className="privacy-note"><span className="privacy-dot" /> All account and transaction data stays in this browser on this device.</div></section>
+function SettingsPage({ accounts, transactions, onUpdate, onChangePassphrase, onLock, onWipe }: { accounts: AccountRecord[]; transactions: TransactionRecord[]; onUpdate: (id: number, name: AccountName, amount: number) => Promise<void>; onChangePassphrase: (passphrase: string) => Promise<void>; onLock: () => void; onWipe: () => Promise<void> }) {
+  return <section className="settings-page"><div className="settings-intro"><div className="eyebrow">WHERE YOUR MONEY LIVES</div><h2>Accounts</h2><p>Set each opening balance. New activity updates the current balance automatically.</p></div><div className="account-settings-list">{accounts.map((account) => <AccountSettings key={account.id} account={account} transactions={transactions} onUpdate={onUpdate} />)}</div><SecuritySettings onChangePassphrase={onChangePassphrase} onLock={onLock} onWipe={onWipe} /><div className="privacy-note"><span className="privacy-dot" /> All account and transaction data stays encrypted in this browser on this device.</div></section>
+}
+
+function SecuritySettings({ onChangePassphrase, onLock, onWipe }: { onChangePassphrase: (passphrase: string) => Promise<void>; onLock: () => void; onWipe: () => Promise<void> }) {
+  const [nextPassphrase, setNextPassphrase] = useState('')
+  const [confirmation, setConfirmation] = useState('')
+  const [message, setMessage] = useState('')
+  const [busy, setBusy] = useState(false)
+  const changePassphrase = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    if (nextPassphrase.length < minimumPassphraseLength) { setMessage(`Use at least ${minimumPassphraseLength} characters.`); return }
+    if (nextPassphrase !== confirmation) { setMessage('Those passphrases do not match.'); return }
+    const secret = nextPassphrase
+    setNextPassphrase('')
+    setConfirmation('')
+    setBusy(true)
+    try { await onChangePassphrase(secret); setMessage('Passphrase changed.') } catch { setMessage('Could not change the passphrase.') } finally { setBusy(false) }
+  }
+  const wipe = async () => {
+    if (!window.confirm('Permanently erase every account, transaction, budget, and encryption key on this device? This cannot be undone.')) return
+    await onWipe()
+  }
+  return <section className="security-settings panel"><div className="security-settings-heading"><div><div className="eyebrow">PRIVATE ON THIS DEVICE</div><h3>Vault security</h3></div><button className="secondary-button lock-button" onClick={onLock}>Lock now</button></div><p className="security-summary">AES-GCM 256-bit encryption · PBKDF2-SHA-256 at {minimumPbkdf2Iterations.toLocaleString()} iterations · automatically locks after 5 idle minutes.</p>
+    <form className="change-passphrase-form" onSubmit={changePassphrase}><div className="eyebrow">CHANGE PASSPHRASE</div><div className="passphrase-fields"><label className="form-field"><span>New passphrase</span><input type="password" autoComplete="off" minLength={minimumPassphraseLength} required value={nextPassphrase} onChange={(event) => setNextPassphrase(event.target.value)} /></label><label className="form-field"><span>Confirm new passphrase</span><input type="password" autoComplete="off" minLength={minimumPassphraseLength} required value={confirmation} onChange={(event) => setConfirmation(event.target.value)} /></label><button className="secondary-button change-passphrase-button" disabled={busy}>{busy ? 'Saving…' : 'Change passphrase'}</button></div>{message && <p className="security-message" role="status">{message}</p>}</form>
+    <div className="wipe-row"><div><strong>Wipe all data</strong><span>Erase encrypted records and the vault key from this device.</span></div><button className="wipe-button" onClick={wipe}>Wipe all data</button></div><p className="recovery-warning settings-warning"><strong>There is no recovery option.</strong> If you forget your passphrase, your encrypted data cannot be recovered.</p>
+  </section>
 }
 
 function AccountSettings({ account, transactions, onUpdate }: { account: AccountRecord; transactions: TransactionRecord[]; onUpdate: (id: number, name: AccountName, amount: number) => Promise<void> }) {
