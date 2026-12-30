@@ -1,4 +1,4 @@
-import { ACCOUNT_NAMES, database, type AccountName, type AccountRecord, type BudgetRecord, type StoredRecord, type TransactionRecord } from './database'
+import { ACCOUNT_NAMES, database, type AccountName, type AccountRecord, type BudgetRecord, type PlanningSettingsRecord, type RecurringBillRecord, type SavingsGoalRecord, type StoredRecord, type TransactionRecord } from './database'
 import { activateVaultKey, createVaultMaterial, decryptRecord, encryptRecord, isVaultUnlocked, lockVaultKey, unwrapVaultKey, wrapActiveKey, type VaultMetadata } from './crypto'
 
 // All IndexedDB reads and writes belong in this module. Application filters run after decryption.
@@ -43,17 +43,17 @@ export const repository = {
     await database.open()
     const metadata = await database.vault.get('main')
     if (metadata) return { hasVault: true, hasLegacyData: false }
-    const [accounts, transactions, budgets] = await Promise.all([
-      database.accounts.count(), database.transactions.count(), database.budgets.count(),
+    const [accounts, transactions, budgets, bills, goals, planning] = await Promise.all([
+      database.accounts.count(), database.transactions.count(), database.budgets.count(), database.recurringBills.count(), database.savingsGoals.count(), database.planning.count(),
     ])
-    return { hasVault: false, hasLegacyData: accounts + transactions + budgets > 0 }
+    return { hasVault: false, hasLegacyData: accounts + transactions + budgets + bills + goals + planning > 0 }
   },
 
   async setupVault(passphrase: string): Promise<void> {
     const existing = await database.vault.get('main')
     if (existing) throw new Error('A vault already exists. Unlock it first.')
-    const [storedAccounts, storedTransactions, storedBudgets] = await Promise.all([
-      database.accounts.toArray(), database.transactions.toArray(), database.budgets.toArray(),
+    const [storedAccounts, storedTransactions, storedBudgets, storedBills, storedGoals, storedPlanning] = await Promise.all([
+      database.accounts.toArray(), database.transactions.toArray(), database.budgets.toArray(), database.recurringBills.toArray(), database.savingsGoals.toArray(), database.planning.toArray(),
     ])
     const legacyAccounts = storedAccounts as unknown as AccountRecord[]
     const fallbackAccountId = legacyAccounts.find((account) => account.name === 'Cash')?.id ?? 4
@@ -71,21 +71,27 @@ export const repository = {
       ...(record.externalId === undefined ? {} : { externalId: record.externalId }),
       ...(record.reportedBalanceNgwee === undefined ? {} : { reportedBalanceNgwee: record.reportedBalanceNgwee }),
     })) as TransactionRecord[]
-    const legacyBudgets = storedBudgets as unknown as BudgetRecord[]
+    const legacyBudgets = (storedBudgets as unknown as Array<Partial<BudgetRecord> & { id?: number }>).map((record) => ({ ...record, name: record.name ?? record.category ?? 'Other', category: record.category ?? 'Other', limitNgwee: record.limitNgwee ?? 0, month: record.month ?? new Date().toISOString().slice(0, 7) })) as BudgetRecord[]
     const accounts = legacyAccounts.length ? legacyAccounts : ACCOUNT_NAMES.map((name, index) => ({ id: index + 1, name, openingBalanceNgwee: 0 }))
     const material = await createVaultMaterial(passphrase)
     activateVaultKey(material.key, material.rawKey)
     try {
-      const [encryptedAccounts, encryptedTransactions, encryptedBudgets] = await Promise.all([
-        encryptCollection(accounts), encryptCollection(legacyTransactions), encryptCollection(legacyBudgets),
+      const [encryptedAccounts, encryptedTransactions, encryptedBudgets, encryptedBills, encryptedGoals, encryptedPlanning] = await Promise.all([
+        encryptCollection(accounts), encryptCollection(legacyTransactions), encryptCollection(legacyBudgets), encryptCollection(storedBills), encryptCollection(storedGoals), encryptCollection(storedPlanning),
       ])
-      await database.transaction('rw', database.accounts, database.transactions, database.budgets, database.vault, async () => {
+      await database.transaction('rw', [database.accounts, database.transactions, database.budgets, database.recurringBills, database.savingsGoals, database.planning, database.vault], async () => {
         await database.accounts.clear()
         await database.transactions.clear()
         await database.budgets.clear()
+        await database.recurringBills.clear()
+        await database.savingsGoals.clear()
+        await database.planning.clear()
         if (encryptedAccounts.length) await database.accounts.bulkAdd(encryptedAccounts)
         if (encryptedTransactions.length) await database.transactions.bulkAdd(encryptedTransactions)
         if (encryptedBudgets.length) await database.budgets.bulkAdd(encryptedBudgets)
+        if (encryptedBills.length) await database.recurringBills.bulkAdd(encryptedBills)
+        if (encryptedGoals.length) await database.savingsGoals.bulkAdd(encryptedGoals)
+        if (encryptedPlanning.length) await database.planning.bulkAdd(encryptedPlanning)
         await database.vault.put(material.metadata)
       })
     } catch (error) {
@@ -113,10 +119,13 @@ export const repository = {
 
   async wipeAllData(): Promise<void> {
     try {
-      await database.transaction('rw', database.accounts, database.transactions, database.budgets, database.vault, async () => {
+      await database.transaction('rw', [database.accounts, database.transactions, database.budgets, database.recurringBills, database.savingsGoals, database.planning, database.vault], async () => {
         await database.accounts.clear()
         await database.transactions.clear()
         await database.budgets.clear()
+        await database.recurringBills.clear()
+        await database.savingsGoals.clear()
+        await database.planning.clear()
         await database.vault.clear()
       })
     } finally {
@@ -176,12 +185,86 @@ export const repository = {
   async listBudgets(): Promise<BudgetRecord[]> {
     requireUnlocked()
     const records = await database.budgets.toArray()
-    return Promise.all(records.map((record) => unseal<BudgetRecord>(record)))
+    const decrypted = await Promise.all(records.map((record) => unseal<BudgetRecord>(record)))
+    return decrypted.map((record) => ({ ...record, month: record.month ?? new Date().toISOString().slice(0, 7) }))
   },
 
   async addBudget(record: BudgetRecord): Promise<number | undefined> {
     requireUnlocked()
     assertNgwee(record.limitNgwee)
     return database.budgets.add(await seal(record))
+  },
+
+  async updateBudget(id: number, record: BudgetRecord): Promise<void> {
+    requireUnlocked()
+    assertNgwee(record.limitNgwee)
+    await database.budgets.put({ ...await seal({ ...record, id }), id })
+  },
+
+  async deleteBudget(id: number): Promise<void> {
+    requireUnlocked()
+    await database.budgets.delete(id)
+  },
+
+  async listRecurringBills(): Promise<RecurringBillRecord[]> {
+    requireUnlocked()
+    const records = await database.recurringBills.toArray()
+    return Promise.all(records.map((record) => unseal<RecurringBillRecord>(record)))
+  },
+
+  async addRecurringBill(record: RecurringBillRecord): Promise<number | undefined> {
+    requireUnlocked()
+    assertNgwee(record.amountNgwee)
+    return database.recurringBills.add(await seal(record))
+  },
+
+  async updateRecurringBill(id: number, record: RecurringBillRecord): Promise<void> {
+    requireUnlocked()
+    assertNgwee(record.amountNgwee)
+    await database.recurringBills.put({ ...await seal({ ...record, id }), id })
+  },
+
+  async deleteRecurringBill(id: number): Promise<void> {
+    requireUnlocked()
+    await database.recurringBills.delete(id)
+  },
+
+  async listSavingsGoals(): Promise<SavingsGoalRecord[]> {
+    requireUnlocked()
+    const records = await database.savingsGoals.toArray()
+    return Promise.all(records.map((record) => unseal<SavingsGoalRecord>(record)))
+  },
+
+  async addSavingsGoal(record: SavingsGoalRecord): Promise<number | undefined> {
+    requireUnlocked()
+    assertNgwee(record.targetNgwee)
+    assertNgwee(record.savedNgwee)
+    assertNgwee(record.setAsideNgwee)
+    return database.savingsGoals.add(await seal(record))
+  },
+
+  async updateSavingsGoal(id: number, record: SavingsGoalRecord): Promise<void> {
+    requireUnlocked()
+    assertNgwee(record.targetNgwee)
+    assertNgwee(record.savedNgwee)
+    assertNgwee(record.setAsideNgwee)
+    await database.savingsGoals.put({ ...await seal({ ...record, id }), id })
+  },
+
+  async deleteSavingsGoal(id: number): Promise<void> {
+    requireUnlocked()
+    await database.savingsGoals.delete(id)
+  },
+
+  async getPlanningSettings(): Promise<PlanningSettingsRecord> {
+    requireUnlocked()
+    const record = await database.planning.get(1)
+    return record ? unseal<PlanningSettingsRecord>(record) : { id: 1, nextIncomeDate: '' }
+  },
+
+  async savePlanningSettings(nextIncomeDate: string): Promise<void> {
+    requireUnlocked()
+    if (nextIncomeDate && !/^\d{4}-\d{2}-\d{2}$/.test(nextIncomeDate)) throw new RangeError('Choose a valid next income date.')
+    await database.planning.put({ ...await seal({ id: 1, nextIncomeDate }), id: 1 })
   },
 }

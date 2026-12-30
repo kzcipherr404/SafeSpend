@@ -31,6 +31,32 @@ export interface BudgetRecord {
   name: string
   limitNgwee: number
   category: string
+  month: string
+}
+
+export type BillFrequency = 'weekly' | 'monthly' | 'yearly'
+
+export interface RecurringBillRecord {
+  id?: number
+  name: string
+  amountNgwee: number
+  dueDate: string
+  frequency: BillFrequency
+  accountId: number
+  paid: boolean
+}
+
+export interface SavingsGoalRecord {
+  id?: number
+  name: string
+  targetNgwee: number
+  savedNgwee: number
+  setAsideNgwee: number
+}
+
+export interface PlanningSettingsRecord {
+  id?: number
+  nextIncomeDate: string
 }
 
 export interface StoredRecord extends EncryptedPayload {
@@ -41,6 +67,9 @@ class BudgetDatabase extends Dexie {
   accounts!: EntityTable<StoredRecord, 'id'>
   transactions!: EntityTable<StoredRecord, 'id'>
   budgets!: EntityTable<StoredRecord, 'id'>
+  recurringBills!: EntityTable<StoredRecord, 'id'>
+  savingsGoals!: EntityTable<StoredRecord, 'id'>
+  planning!: EntityTable<StoredRecord, 'id'>
   vault!: EntityTable<VaultMetadata, 'id'>
 
   constructor() {
@@ -58,6 +87,15 @@ class BudgetDatabase extends Dexie {
       accounts: '++id',
       transactions: '++id',
       budgets: '++id',
+      vault: '&id',
+    })
+    this.version(4).stores({
+      accounts: '++id',
+      transactions: '++id',
+      budgets: '++id',
+      recurringBills: '++id',
+      savingsGoals: '++id',
+      planning: '++id',
       vault: '&id',
     })
   }

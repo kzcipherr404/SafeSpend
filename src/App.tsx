@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react'
 import { accountBalanceNgwee, spendingNgwee } from './data/calculations'
-import { type AccountName, type AccountRecord, type TransactionKind, type TransactionRecord } from './data/database'
+import { type AccountName, type AccountRecord, type BudgetRecord, type PlanningSettingsRecord, type RecurringBillRecord, type SavingsGoalRecord, type TransactionKind, type TransactionRecord } from './data/database'
 import { formatNgwee, ngweeToInputString, parseMoneyToNgwee } from './data/money'
+import { calculateSafeToSpendToday } from './data/safeSpend'
 import { repository, type SecurityStatus } from './data/repository'
 import { minimumPassphraseLength, minimumPbkdf2Iterations } from './data/crypto'
 import { SmsImport } from './SmsImport'
@@ -20,6 +21,10 @@ function App() {
   const [activePage, setActivePage] = useState<Page>('Home')
   const [accounts, setAccounts] = useState<AccountRecord[]>([])
   const [transactions, setTransactions] = useState<TransactionRecord[]>([])
+  const [budgets, setBudgets] = useState<BudgetRecord[]>([])
+  const [bills, setBills] = useState<RecurringBillRecord[]>([])
+  const [goals, setGoals] = useState<SavingsGoalRecord[]>([])
+  const [planning, setPlanning] = useState<PlanningSettingsRecord>({ id: 1, nextIncomeDate: '' })
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [security, setSecurity] = useState<SecurityStatus | null>(null)
@@ -28,9 +33,15 @@ function App() {
   const [editing, setEditing] = useState<TransactionRecord | null>(null)
 
   const refresh = useCallback(async () => {
-    const [nextAccounts, nextTransactions] = await Promise.all([repository.listAccounts(), repository.listTransactions()])
+    const [nextAccounts, nextTransactions, nextBudgets, nextBills, nextGoals, nextPlanning] = await Promise.all([
+      repository.listAccounts(), repository.listTransactions(), repository.listBudgets(), repository.listRecurringBills(), repository.listSavingsGoals(), repository.getPlanningSettings(),
+    ])
     setAccounts(nextAccounts)
     setTransactions(nextTransactions)
+    setBudgets(nextBudgets)
+    setBills(nextBills)
+    setGoals(nextGoals)
+    setPlanning(nextPlanning)
   }, [])
 
   useEffect(() => {
@@ -50,6 +61,10 @@ function App() {
     setVaultUnlocked(false)
     setAccounts([])
     setTransactions([])
+    setBudgets([])
+    setBills([])
+    setGoals([])
+    setPlanning({ id: 1, nextIncomeDate: '' })
     setFormOpen(false)
     setEditing(null)
   }, [])
@@ -107,6 +122,10 @@ function App() {
     await repository.wipeAllData()
     setAccounts([])
     setTransactions([])
+    setBudgets([])
+    setBills([])
+    setGoals([])
+    setPlanning({ id: 1, nextIncomeDate: '' })
     setVaultUnlocked(false)
     setSecurity({ hasVault: false, hasLegacyData: false })
   }
@@ -134,6 +153,7 @@ function App() {
   const monthly = transactions.filter((item) => item.occurredAt.startsWith(month))
   const income = monthly.reduce((sum, item) => sum + (item.kind === 'income' ? item.amountNgwee : 0), 0)
   const spending = spendingNgwee(monthly)
+  const safeSpend = calculateSafeToSpendToday({ totalBalanceNgwee: balance, bills, goals, nextIncomeDate: planning.nextIncomeDate, today: localToday() })
 
   return (
     <div className="app-shell">
@@ -149,7 +169,7 @@ function App() {
         <div className="content-wrap">
           <div className="page-heading"><div><div className="eyebrow">YOUR FINANCES, IN FOCUS</div><h1>{activePage}</h1></div>{activePage !== 'Settings' && <button className="primary-button" onClick={openNewTransaction}><span aria-hidden="true">＋</span> Add transaction</button>}</div>
           {error && <div role="alert" className="notice error-notice">{error}</div>}
-          {activePage === 'Home' ? <HomePage accounts={accounts} transactions={transactions} balance={balance} income={income} spending={spending} onOpenBudgets={() => setActivePage('Budgets')} onAdd={openNewTransaction} /> : activePage === 'Transactions' ? <TransactionsPage accounts={accounts} transactions={transactions} onAdd={openNewTransaction} onEdit={editTransaction} onDelete={deleteTransaction} onImportSave={async (records) => { await repository.addTransactions(records); await refresh() }} onManual={openNewTransaction} /> : activePage === 'Settings' ? <SettingsPage accounts={accounts} transactions={transactions} onUpdate={async (id, name, amount) => { await repository.updateAccountOpeningBalance(id, name, amount); await refresh() }} onChangePassphrase={changePassphrase} onLock={lockNow} onWipe={wipeVault} /> : <EmptyPage />}
+          {activePage === 'Home' ? <HomePage accounts={accounts} transactions={transactions} balance={balance} income={income} spending={spending} safeSpend={safeSpend} onOpenBudgets={() => setActivePage('Budgets')} onAdd={openNewTransaction} /> : activePage === 'Transactions' ? <TransactionsPage accounts={accounts} transactions={transactions} onAdd={openNewTransaction} onEdit={editTransaction} onDelete={deleteTransaction} onImportSave={async (records) => { await repository.addTransactions(records); await refresh() }} onManual={openNewTransaction} /> : activePage === 'Settings' ? <SettingsPage accounts={accounts} transactions={transactions} onUpdate={async (id, name, amount) => { await repository.updateAccountOpeningBalance(id, name, amount); await refresh() }} onChangePassphrase={changePassphrase} onLock={lockNow} onWipe={wipeVault} /> : <PlanningPage accounts={accounts} budgets={budgets} bills={bills} goals={goals} planning={planning} transactions={transactions} onRefresh={refresh} />}
         </div>
       </main>
 
@@ -192,10 +212,13 @@ function NavButton({ page, activePage, onChoose, mobile = false, count }: { page
   return <button className={`${mobile ? 'bottom-nav-item' : 'nav-item'} ${activePage === page.name ? 'active' : ''}`} onClick={() => onChoose(page.name)} aria-current={activePage === page.name ? 'page' : undefined}>{!mobile && <span className="nav-icon" aria-hidden="true">{page.icon}</span>}{mobile && <span aria-hidden="true">{page.icon}</span>}{page.name}{count !== undefined && !mobile && <span className="nav-count">{count}</span>}</button>
 }
 
-function HomePage({ accounts, transactions, balance, income, spending, onOpenBudgets, onAdd }: { accounts: AccountRecord[]; transactions: TransactionRecord[]; balance: number; income: number; spending: number; onOpenBudgets: () => void; onAdd: () => void }) {
+function HomePage({ accounts, transactions, balance, income, spending, safeSpend, onOpenBudgets, onAdd }: { accounts: AccountRecord[]; transactions: TransactionRecord[]; balance: number; income: number; spending: number; safeSpend: ReturnType<typeof calculateSafeToSpendToday>; onOpenBudgets: () => void; onAdd: () => void }) {
+  const [showBreakdown, setShowBreakdown] = useState(false)
   const recent = transactions.slice(0, 4)
   return <>
     <section className="welcome-row"><div><h2>Your money, at a glance <span aria-hidden="true">✳</span></h2><p>Five accounts, one clear picture.</p></div><div className="month-select">{new Date().toLocaleDateString('en-ZM', { month: 'long', year: 'numeric' })}</div></section>
+    <button className="safe-spend-hero" onClick={() => setShowBreakdown(true)} aria-label={`Safe to spend today ${formatNgwee(safeSpend.safeToSpendNgwee)}. Tap for breakdown`}><span className="eyebrow">SAFE TO SPEND TODAY</span><strong>{formatNgwee(safeSpend.safeToSpendNgwee)}</strong><span>{safeSpend.isPastIncomeDate ? 'Your next income date has passed · Update your plan' : !safeSpend.hasNextIncomeDate ? 'Set your next income date to see your daily amount' : safeSpend.daysUntilIncome === 0 ? 'Income expected today · Tap for breakdown' : `${safeSpend.daysUntilIncome} days until next income · Tap for breakdown`}</span></button>
+    {showBreakdown && <div className="form-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setShowBreakdown(false) }}><section className="safe-breakdown panel" role="dialog" aria-modal="true" aria-labelledby="safe-breakdown-title"><header className="sheet-header"><div><div className="eyebrow">YOUR DAILY PLAN</div><h2 id="safe-breakdown-title">Safe to spend breakdown</h2></div><button className="close-sheet" aria-label="Close breakdown" onClick={() => setShowBreakdown(false)}>×</button></header><div className="safe-breakdown-body"><BreakdownRow label="Total balance" value={safeSpend.totalBalanceNgwee} /><BreakdownRow label="Unpaid bills due before next income" value={-safeSpend.billsDueNgwee} /><BreakdownRow label="Savings set aside this period" value={-safeSpend.savingsSetAsideNgwee} /><div className="breakdown-total"><span>Available for this period</span><strong>{formatNgwee(safeSpend.remainderNgwee)}</strong></div><p>{safeSpend.isPastIncomeDate ? 'Your next income date is in the past. Update it in Budgets to calculate a daily amount.' : !safeSpend.hasNextIncomeDate ? 'Add your next income date in Budgets to calculate a daily amount.' : safeSpend.daysUntilIncome === 0 ? 'Income is expected today, using a one day window.' : `Available amount divided by ${safeSpend.daysUntilIncome} days until income.`}</p><div className="breakdown-result"><span>Safe to spend today</span><strong>{formatNgwee(safeSpend.safeToSpendNgwee)}</strong></div><button className="secondary-button" onClick={() => { setShowBreakdown(false); onOpenBudgets() }}>Open budgets and plan</button></div></section></div>}
     <section className="summary-grid" aria-label="Monthly summary">
       <article className="summary-card balance-card"><div className="card-label">TOTAL BALANCE <span className="card-symbol">↗</span></div><div className="amount">{formatNgwee(balance)}</div><div className="card-note"><span className="soft-pill">ZMW</span> Across {accounts.length} accounts</div><div className="balance-decoration" aria-hidden="true">◒</div></article>
       <article className="summary-card"><div className="card-label">INCOME THIS MONTH</div><div className="amount">{formatNgwee(income)}</div><div className="card-note"><span className="trend-icon">↗</span> Income recorded this month</div><div className="mini-bars" aria-hidden="true">{Array.from({ length: 12 }, (_, index) => <i key={index} />)}</div></article>
@@ -303,8 +326,55 @@ function TransactionForm({ accounts, initial, onClose, onSave }: { accounts: Acc
     </form></section></div>
 }
 
-function EmptyPage() {
-  return <section className="page-empty panel"><div className="page-empty-icon" aria-hidden="true">▤</div><h2>Make a plan for your kwacha</h2><p>Set spending limits that work for your life.</p></section>
+function BreakdownRow({ label, value }: { label: string; value: number }) {
+  return <div className="breakdown-row"><span>{label}</span><strong>{formatNgwee(value)}</strong></div>
+}
+
+function PlanningPage({ accounts, budgets, bills, goals, planning, transactions, onRefresh }: { accounts: AccountRecord[]; budgets: BudgetRecord[]; bills: RecurringBillRecord[]; goals: SavingsGoalRecord[]; planning: PlanningSettingsRecord; transactions: TransactionRecord[]; onRefresh: () => Promise<void> }) {
+  const [month, setMonth] = useState(localToday().slice(0, 7))
+  const [category, setCategory] = useState(categories[0])
+  const [budgetAmount, setBudgetAmount] = useState('')
+  const [editingBudget, setEditingBudget] = useState<BudgetRecord | null>(null)
+  const [nextIncomeDate, setNextIncomeDate] = useState(planning.nextIncomeDate)
+  const [billName, setBillName] = useState('')
+  const [billAmount, setBillAmount] = useState('')
+  const [billDueDate, setBillDueDate] = useState(localToday())
+  const [billFrequency, setBillFrequency] = useState<RecurringBillRecord['frequency']>('monthly')
+  const [billAccountId, setBillAccountId] = useState(String(accounts[0]?.id ?? ''))
+  const [goalName, setGoalName] = useState('')
+  const [goalTarget, setGoalTarget] = useState('')
+  const [goalSaved, setGoalSaved] = useState('')
+  const [goalSetAside, setGoalSetAside] = useState('')
+  const [notice, setNotice] = useState('')
+  const monthBudgets = budgets.filter((item) => item.month === month)
+  const usedByCategory = (name: string) => transactions.filter((item) => item.kind === 'expense' && item.category === name && item.occurredAt.startsWith(month)).reduce((sum, item) => sum + item.amountNgwee + item.feeNgwee, 0)
+  const saveBudget = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    const limitNgwee = parseMoneyToNgwee(budgetAmount)
+    if (limitNgwee === null || limitNgwee <= 0) { setNotice('Enter a budget amount above K 0.00.'); return }
+    const record: BudgetRecord = { ...(editingBudget?.id === undefined ? {} : { id: editingBudget.id }), name: category, category, month, limitNgwee }
+    try { if (editingBudget?.id !== undefined) await repository.updateBudget(editingBudget.id, record); else await repository.addBudget(record); setBudgetAmount(''); setEditingBudget(null); setNotice('Budget saved.'); await onRefresh() } catch { setNotice('Could not save this budget.') }
+  }
+  const saveBill = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    const amountNgwee = parseMoneyToNgwee(billAmount)
+    if (!billName.trim() || amountNgwee === null || amountNgwee <= 0 || !billDueDate || !billAccountId) { setNotice('Enter the bill name, amount, due date and account.'); return }
+    try { await repository.addRecurringBill({ name: billName.trim(), amountNgwee, dueDate: billDueDate, frequency: billFrequency, accountId: Number(billAccountId), paid: false }); setBillName(''); setBillAmount(''); setNotice('Recurring bill saved.'); await onRefresh() } catch { setNotice('Could not save this bill.') }
+  }
+  const saveGoal = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    const targetNgwee = parseMoneyToNgwee(goalTarget), savedNgwee = parseMoneyToNgwee(goalSaved || '0'), setAsideNgwee = parseMoneyToNgwee(goalSetAside || '0')
+    if (!goalName.trim() || targetNgwee === null || targetNgwee <= 0 || savedNgwee === null || setAsideNgwee === null) { setNotice('Enter a goal name and valid amounts.'); return }
+    try { await repository.addSavingsGoal({ name: goalName.trim(), targetNgwee, savedNgwee, setAsideNgwee }); setGoalName(''); setGoalTarget(''); setGoalSaved(''); setGoalSetAside(''); setNotice('Savings goal saved.'); await onRefresh() } catch { setNotice('Could not save this goal.') }
+  }
+  const accountName = (id: number) => accounts.find((item) => item.id === id)?.name ?? 'Account'
+  return <section className="planning-page">
+    <section className="panel planning-section income-plan"><div className="planning-heading"><div><div className="eyebrow">PLAN AHEAD</div><h2>Next income date</h2><p>Used to divide the available money into a daily amount.</p></div></div><form className="inline-plan-form" onSubmit={async (event) => { event.preventDefault(); try { await repository.savePlanningSettings(nextIncomeDate); setNotice('Next income date saved.'); await onRefresh() } catch { setNotice('Could not save the income date.') } }}><label className="form-field"><span>Expected date</span><input type="date" value={nextIncomeDate} onChange={(event) => setNextIncomeDate(event.target.value)} /></label><button className="primary-button">Save date</button></form></section>
+    <section className="panel planning-section"><div className="planning-heading"><div><div className="eyebrow">SPENDING LIMITS</div><h2>Monthly category budgets</h2><p>Track recorded expenses and fees against a category limit.</p></div><label className="filter-field planning-month"><span className="sr-only">Budget month</span><input type="month" value={month} onChange={(event) => setMonth(event.target.value)} /></label></div><form className="planning-form budget-form" onSubmit={saveBudget}><label className="form-field"><span>Category</span><select value={category} onChange={(event) => setCategory(event.target.value)}>{categories.filter((item) => item !== 'Income').map((item) => <option key={item}>{item}</option>)}</select></label><label className="form-field"><span>Monthly limit (ZMW)</span><input inputMode="decimal" placeholder="0.00" value={budgetAmount} onChange={(event) => setBudgetAmount(event.target.value)} /></label><button className="primary-button">{editingBudget ? 'Update budget' : 'Add budget'}</button>{editingBudget && <button type="button" className="secondary-button" onClick={() => { setEditingBudget(null); setBudgetAmount('') }}>Cancel edit</button>}</form><div className="plan-list">{monthBudgets.map((item) => { const used = usedByCategory(item.category); const percent = item.limitNgwee > 0 ? Math.min(100, Math.round(used * 100 / item.limitNgwee)) : 0; return <article className="plan-list-row" key={item.id}><div className="plan-list-main"><strong>{item.category}</strong><span>{formatNgwee(used)} of {formatNgwee(item.limitNgwee)} used</span><div className="budget-progress"><i style={{ width: `${percent}%` }} /></div></div><div className="plan-row-buttons"><button className="row-action" onClick={() => { setEditingBudget(item); setCategory(item.category); setBudgetAmount(ngweeToInputString(item.limitNgwee)) }}>Edit</button><button className="row-action delete-action" onClick={async () => { if (item.id !== undefined && window.confirm(`Delete ${item.category} budget?`)) { await repository.deleteBudget(item.id); await onRefresh() } }}>Delete</button></div></article> })}{!monthBudgets.length && <p className="plan-empty">No budgets for this month yet.</p>}</div></section>
+    <section className="panel planning-section"><div className="planning-heading"><div><div className="eyebrow">UPCOMING PAYMENTS</div><h2>Recurring bills</h2><p>Unpaid bills due before next income are reserved automatically.</p></div></div><form className="planning-form bill-form" onSubmit={saveBill}><label className="form-field"><span>Bill name</span><input value={billName} onChange={(event) => setBillName(event.target.value)} placeholder="Rent, electricity…" /></label><label className="form-field"><span>Amount (ZMW)</span><input inputMode="decimal" placeholder="0.00" value={billAmount} onChange={(event) => setBillAmount(event.target.value)} /></label><label className="form-field"><span>Due date</span><input type="date" value={billDueDate} onChange={(event) => setBillDueDate(event.target.value)} /></label><label className="form-field"><span>Repeats</span><select value={billFrequency} onChange={(event) => setBillFrequency(event.target.value as RecurringBillRecord['frequency'])}><option value="weekly">Weekly</option><option value="monthly">Monthly</option><option value="yearly">Yearly</option></select></label><label className="form-field"><span>Pay from</span><select value={billAccountId} onChange={(event) => setBillAccountId(event.target.value)}>{accounts.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label><button className="primary-button">Add bill</button></form><div className="plan-list">{bills.map((item) => <article className="plan-list-row" key={item.id}><label className="bill-paid"><input type="checkbox" checked={item.paid} onChange={async () => { if (item.id !== undefined) { await repository.updateRecurringBill(item.id, { ...item, paid: !item.paid }); await onRefresh() } }} /><span>{item.paid ? 'Paid' : 'Unpaid'}</span></label><div className="plan-list-main"><strong>{item.name}</strong><span>{formatNgwee(item.amountNgwee)} · due {item.dueDate} · {item.frequency} · {accountName(item.accountId)}</span></div><button className="row-action delete-action" onClick={async () => { if (item.id !== undefined && window.confirm(`Delete ${item.name}?`)) { await repository.deleteRecurringBill(item.id); await onRefresh() } }}>Delete</button></article>)}{!bills.length && <p className="plan-empty">Add bills you expect to pay regularly.</p>}</div></section>
+    <section className="panel planning-section"><div className="planning-heading"><div><div className="eyebrow">SAVING WITH PURPOSE</div><h2>Savings goals</h2><p>Set aside an amount for this period to reserve it in your daily plan.</p></div></div><form className="planning-form goal-form" onSubmit={saveGoal}><label className="form-field"><span>Goal name</span><input value={goalName} onChange={(event) => setGoalName(event.target.value)} placeholder="Emergency fund…" /></label><label className="form-field"><span>Target (ZMW)</span><input inputMode="decimal" placeholder="0.00" value={goalTarget} onChange={(event) => setGoalTarget(event.target.value)} /></label><label className="form-field"><span>Saved so far (ZMW)</span><input inputMode="decimal" placeholder="0.00" value={goalSaved} onChange={(event) => setGoalSaved(event.target.value)} /></label><label className="form-field"><span>Set aside this period (ZMW)</span><input inputMode="decimal" placeholder="0.00" value={goalSetAside} onChange={(event) => setGoalSetAside(event.target.value)} /></label><button className="primary-button">Add goal</button></form><div className="plan-list">{goals.map((item) => <article className="plan-list-row" key={item.id}><div className="plan-list-main"><strong>{item.name}</strong><span>{formatNgwee(item.savedNgwee)} saved of {formatNgwee(item.targetNgwee)} · {formatNgwee(item.setAsideNgwee)} set aside this period</span></div><button className="row-action delete-action" onClick={async () => { if (item.id !== undefined && window.confirm(`Delete ${item.name}?`)) { await repository.deleteSavingsGoal(item.id); await onRefresh() } }}>Delete</button></article>)}{!goals.length && <p className="plan-empty">Add a goal and choose how much to reserve this period.</p>}</div></section>
+    {notice && <p className="plan-notice" role="status">{notice}</p>}
+  </section>
 }
 
 export default App

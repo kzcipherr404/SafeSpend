@@ -19,6 +19,10 @@ vi.mock('./data/repository', () => ({
       { id: 5, name: 'Bank', openingBalanceNgwee: 0 },
     ],
     listTransactions: async () => [],
+    listBudgets: async () => [],
+    listRecurringBills: async () => [],
+    listSavingsGoals: async () => [],
+    getPlanningSettings: async () => ({ id: 1, nextIncomeDate: '' }),
   },
 }))
 
