@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+import { useRegisterSW } from 'virtual:pwa-register/react'
 import { accountBalanceNgwee, spendingNgwee } from './data/calculations'
 import { type AccountName, type AccountRecord, type BudgetRecord, type PlanningSettingsRecord, type RecurringBillRecord, type SavingsGoalRecord, type TransactionKind, type TransactionRecord } from './data/database'
 import { formatNgwee, ngweeToInputString, parseMoneyToNgwee } from './data/money'
@@ -19,6 +20,7 @@ const localToday = () => {
 }
 
 function App() {
+  const { needRefresh: [needRefresh, setNeedRefresh], updateServiceWorker } = useRegisterSW()
   const [activePage, setActivePage] = useState<Page>('Home')
   const [accounts, setAccounts] = useState<AccountRecord[]>([])
   const [transactions, setTransactions] = useState<TransactionRecord[]>([])
@@ -32,6 +34,7 @@ function App() {
   const [vaultUnlocked, setVaultUnlocked] = useState(false)
   const [formOpen, setFormOpen] = useState(false)
   const [editing, setEditing] = useState<TransactionRecord | null>(null)
+  const updatePrompt = needRefresh ? <aside className="update-prompt" role="status"><span>A new version of Budget Tracker is ready.</span><button className="primary-button" onClick={() => { void updateServiceWorker(true) }}>Update now</button><button className="update-dismiss" onClick={() => setNeedRefresh(false)}>Later</button></aside> : null
 
   const refresh = useCallback(async () => {
     const [nextAccounts, nextTransactions, nextBudgets, nextBills, nextGoals, nextPlanning] = await Promise.all([
@@ -131,9 +134,9 @@ function App() {
     setSecurity({ hasVault: false, hasLegacyData: false })
   }
 
-  if (loading || !security) return <VaultLoading error={error} />
-  if (!security.hasVault) return <VaultGate mode="setup" hasLegacyData={security.hasLegacyData} onSubmit={setupVault} />
-  if (!vaultUnlocked) return <VaultGate mode="unlock" hasLegacyData={false} onSubmit={unlockVault} />
+  if (loading || !security) return <>{updatePrompt}<VaultLoading error={error} /></>
+  if (!security.hasVault) return <>{updatePrompt}<VaultGate mode="setup" hasLegacyData={security.hasLegacyData} onSubmit={setupVault} /></>
+  if (!vaultUnlocked) return <>{updatePrompt}<VaultGate mode="unlock" hasLegacyData={false} onSubmit={unlockVault} /></>
 
   const openNewTransaction = () => { setEditing(null); setFormOpen(true) }
   const saveTransaction = async (record: TransactionRecord) => {
@@ -170,11 +173,12 @@ function App() {
         <div className="content-wrap">
           <div className="page-heading"><div><div className="eyebrow">YOUR FINANCES, IN FOCUS</div><h1>{activePage}</h1></div>{activePage !== 'Settings' && <button className="primary-button" onClick={openNewTransaction}><span aria-hidden="true">＋</span> Add transaction</button>}</div>
           {error && <div role="alert" className="notice error-notice">{error}</div>}
-          {activePage === 'Home' ? <HomePage accounts={accounts} transactions={transactions} balance={balance} income={income} spending={spending} goals={goals} safeSpend={safeSpend} onOpenBudgets={() => setActivePage('Budgets')} onAdd={openNewTransaction} /> : activePage === 'Transactions' ? <TransactionsPage accounts={accounts} transactions={transactions} onAdd={openNewTransaction} onEdit={editTransaction} onDelete={deleteTransaction} onImportSave={async (records) => { await repository.addTransactions(records); await refresh() }} onManual={openNewTransaction} /> : activePage === 'Settings' ? <SettingsPage accounts={accounts} transactions={transactions} onUpdate={async (id, name, amount) => { await repository.updateAccountOpeningBalance(id, name, amount); await refresh() }} onChangePassphrase={changePassphrase} onLock={lockNow} onWipe={wipeVault} /> : <PlanningPage accounts={accounts} budgets={budgets} bills={bills} goals={goals} planning={planning} transactions={transactions} onRefresh={refresh} />}
+          {activePage === 'Home' ? <HomePage accounts={accounts} transactions={transactions} balance={balance} income={income} spending={spending} goals={goals} safeSpend={safeSpend} onOpenBudgets={() => setActivePage('Budgets')} onAdd={openNewTransaction} /> : activePage === 'Transactions' ? <TransactionsPage accounts={accounts} transactions={transactions} onAdd={openNewTransaction} onEdit={editTransaction} onDelete={deleteTransaction} onImportSave={async (records) => { await repository.addTransactions(records); await refresh() }} onManual={openNewTransaction} /> : activePage === 'Settings' ? <SettingsPage accounts={accounts} transactions={transactions} onUpdate={async (id, name, amount) => { await repository.updateAccountOpeningBalance(id, name, amount); await refresh() }} onChangePassphrase={changePassphrase} onLock={lockNow} onWipe={wipeVault} onRestoreBackup={async (backup, passphrase) => { await repository.restoreBackup(backup, passphrase); lockNow() }} /> : <PlanningPage accounts={accounts} budgets={budgets} bills={bills} goals={goals} planning={planning} transactions={transactions} onRefresh={refresh} />}
         </div>
       </main>
 
       <nav className="bottom-nav" aria-label="Main navigation">{pages.map((page) => <NavButton key={page.name} page={page} activePage={activePage} onChoose={setActivePage} mobile count={page.name === 'Transactions' ? transactions.length : undefined} />)}</nav>
+      {updatePrompt}
       {formOpen && <TransactionForm accounts={accounts} initial={editing} onClose={() => { setFormOpen(false); setEditing(null) }} onSave={saveTransaction} />}
     </div>
   )
@@ -294,15 +298,55 @@ function TransactionRow({ item, accounts, compact = false, onEdit, onDelete }: {
   return <article className={`transaction-row ${compact ? 'compact' : ''}`}><span className={`transaction-kind-icon ${item.kind}`} aria-hidden="true">{item.kind === 'income' ? '↙' : item.kind === 'transfer' ? '⇄' : '↗'}</span><div className="transaction-description"><strong>{title}</strong><span>{item.kind === 'transfer' ? `${accountName(item.accountId)} → ${accountName(item.toAccountId ?? 0)}` : `${item.category} · ${accountName(item.accountId)}`}{item.feeNgwee > 0 ? ` · Fee ${formatNgwee(item.feeNgwee)}` : ''}</span>{!compact && item.note && <small>{item.note}</small>}</div><time dateTime={item.occurredAt}>{compact ? '' : item.occurredAt}</time><strong className={`transaction-amount ${item.kind}`}>{signedAmount}</strong>{!compact && <div className="row-actions"><button className="row-action" aria-label={`Edit ${title}`} onClick={() => onEdit?.(item)}>Edit</button><button className="row-action delete-action" aria-label={`Delete ${title}`} onClick={() => { if (item.id !== undefined && window.confirm('Delete this transaction?')) onDelete?.(item.id) }}>Delete</button></div>}</article>
 }
 
-function SettingsPage({ accounts, transactions, onUpdate, onChangePassphrase, onLock, onWipe }: { accounts: AccountRecord[]; transactions: TransactionRecord[]; onUpdate: (id: number, name: AccountName, amount: number) => Promise<void>; onChangePassphrase: (passphrase: string) => Promise<void>; onLock: () => void; onWipe: () => Promise<void> }) {
-  return <section className="settings-page"><div className="settings-intro"><div className="eyebrow">WHERE YOUR MONEY LIVES</div><h2>Accounts</h2><p>Set each opening balance. New activity updates the current balance automatically.</p></div><div className="account-settings-list">{accounts.map((account) => <AccountSettings key={account.id} account={account} transactions={transactions} onUpdate={onUpdate} />)}</div><SecuritySettings onChangePassphrase={onChangePassphrase} onLock={onLock} onWipe={onWipe} /><div className="privacy-note"><span className="privacy-dot" /> All account and transaction data stays encrypted in this browser on this device.</div></section>
+function SettingsPage({ accounts, transactions, onUpdate, onChangePassphrase, onLock, onWipe, onRestoreBackup }: { accounts: AccountRecord[]; transactions: TransactionRecord[]; onUpdate: (id: number, name: AccountName, amount: number) => Promise<void>; onChangePassphrase: (passphrase: string) => Promise<void>; onLock: () => void; onWipe: () => Promise<void>; onRestoreBackup: (backup: unknown, passphrase: string) => Promise<void> }) {
+  return <section className="settings-page"><div className="settings-intro"><div className="eyebrow">WHERE YOUR MONEY LIVES</div><h2>Accounts</h2><p>Set each opening balance. New activity updates the current balance automatically.</p></div><div className="account-settings-list">{accounts.map((account) => <AccountSettings key={account.id} account={account} transactions={transactions} onUpdate={onUpdate} />)}</div><SecuritySettings onChangePassphrase={onChangePassphrase} onLock={onLock} onWipe={onWipe} onRestoreBackup={onRestoreBackup} /><div className="privacy-note"><span className="privacy-dot" /> All account and transaction data stays encrypted in this browser on this device.</div></section>
 }
 
-function SecuritySettings({ onChangePassphrase, onLock, onWipe }: { onChangePassphrase: (passphrase: string) => Promise<void>; onLock: () => void; onWipe: () => Promise<void> }) {
+function SecuritySettings({ onChangePassphrase, onLock, onWipe, onRestoreBackup }: { onChangePassphrase: (passphrase: string) => Promise<void>; onLock: () => void; onWipe: () => Promise<void>; onRestoreBackup: (backup: unknown, passphrase: string) => Promise<void> }) {
   const [nextPassphrase, setNextPassphrase] = useState('')
   const [confirmation, setConfirmation] = useState('')
   const [message, setMessage] = useState('')
   const [busy, setBusy] = useState(false)
+  const backupInput = useRef<HTMLInputElement>(null)
+  const [pendingBackup, setPendingBackup] = useState<{ name: string; value: unknown } | null>(null)
+  const [backupPassphrase, setBackupPassphrase] = useState('')
+  const [backupBusy, setBackupBusy] = useState(false)
+  const [backupMessage, setBackupMessage] = useState('')
+  const exportBackup = async () => {
+    try {
+      const backup = await repository.exportBackup()
+      const blobUrl = URL.createObjectURL(new Blob([JSON.stringify(backup)], { type: 'application/json' }))
+      const link = document.createElement('a')
+      link.href = blobUrl
+      link.download = `budget-tracker-backup-${new Date().toISOString().slice(0, 10)}.json`
+      document.body.append(link)
+      link.click()
+      link.remove()
+      window.setTimeout(() => URL.revokeObjectURL(blobUrl), 1_000)
+      setBackupMessage('Encrypted backup downloaded. Keep the vault passphrase safe; it is needed to restore this file.')
+    } catch { setBackupMessage('Could not create the backup file.') }
+  }
+  const chooseBackup = async (file: File | undefined) => {
+    if (!file) return
+    if (file.size > 64 * 1024 * 1024) { setBackupMessage('This backup file is too large to import.'); return }
+    if (!window.confirm('Importing this backup will replace all accounts, transactions, budgets, bills, goals and settings on this device. Continue?')) return
+    try {
+      const value: unknown = JSON.parse(await file.text())
+      setPendingBackup({ name: file.name, value })
+      setBackupPassphrase('')
+      setBackupMessage('Enter the passphrase used when this backup was created. The backup will be checked before any data is replaced.')
+    } catch { setBackupMessage('That file is not a readable Budget Tracker backup.') }
+  }
+  const restoreBackup = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    if (!pendingBackup || !backupPassphrase) return
+    const secret = backupPassphrase
+    setBackupPassphrase('')
+    setBackupBusy(true)
+    try { await onRestoreBackup(pendingBackup.value, secret); setPendingBackup(null) }
+    catch { setBackupMessage('Could not verify this backup. Nothing on this device was replaced. Check the file and its passphrase.') }
+    finally { setBackupBusy(false) }
+  }
   const changePassphrase = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     if (nextPassphrase.length < minimumPassphraseLength) { setMessage(`Use at least ${minimumPassphraseLength} characters.`); return }
@@ -319,6 +363,8 @@ function SecuritySettings({ onChangePassphrase, onLock, onWipe }: { onChangePass
   }
   return <section className="security-settings panel"><div className="security-settings-heading"><div><div className="eyebrow">PRIVATE ON THIS DEVICE</div><h3>Vault security</h3></div><button className="secondary-button lock-button" onClick={onLock}>Lock now</button></div><p className="security-summary">AES-GCM 256-bit encryption · PBKDF2-SHA-256 at {minimumPbkdf2Iterations.toLocaleString()} iterations · automatically locks after 5 idle minutes.</p>
     <form className="change-passphrase-form" onSubmit={changePassphrase}><div className="eyebrow">CHANGE PASSPHRASE</div><div className="passphrase-fields"><label className="form-field"><span>New passphrase</span><input type="password" autoComplete="off" minLength={minimumPassphraseLength} required value={nextPassphrase} onChange={(event) => setNextPassphrase(event.target.value)} /></label><label className="form-field"><span>Confirm new passphrase</span><input type="password" autoComplete="off" minLength={minimumPassphraseLength} required value={confirmation} onChange={(event) => setConfirmation(event.target.value)} /></label><button className="secondary-button change-passphrase-button" disabled={busy}>{busy ? 'Saving…' : 'Change passphrase'}</button></div>{message && <p className="security-message" role="status">{message}</p>}</form>
+    <div className="backup-settings"><div><div className="eyebrow">MOVE YOUR DATA</div><strong>Encrypted backup</strong><span>Export a portable encrypted copy, or restore one from another device.</span></div><div className="backup-buttons"><button className="secondary-button" onClick={() => void exportBackup()}>Export backup</button><button className="secondary-button" onClick={() => backupInput.current?.click()}>Import backup</button><input ref={backupInput} className="sr-only" type="file" accept="application/json,.json" aria-label="Choose encrypted backup file" onChange={(event) => { void chooseBackup(event.target.files?.[0]); event.currentTarget.value = '' }} /></div>{backupMessage && <p className="security-message backup-message" role="status">{backupMessage}</p>}</div>
+    {pendingBackup && <div className="form-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget && !backupBusy) setPendingBackup(null) }}><form className="backup-restore-dialog" role="dialog" aria-modal="true" aria-labelledby="backup-restore-title" onSubmit={restoreBackup}><div className="eyebrow">VERIFY BEFORE RESTORE</div><h3 id="backup-restore-title">Restore encrypted backup</h3><p>File: {pendingBackup.name}. Your current data will only be replaced after the passphrase and every encrypted record are verified. You will be locked after restore.</p><label className="form-field"><span>Backup passphrase</span><input type="password" autoComplete="off" required value={backupPassphrase} onChange={(event) => setBackupPassphrase(event.target.value)} /></label><div className="backup-dialog-actions"><button className="cancel-button" type="button" disabled={backupBusy} onClick={() => setPendingBackup(null)}>Cancel</button><button className="primary-button" disabled={backupBusy}>{backupBusy ? 'Verifying…' : 'Verify and restore'}</button></div></form></div>}
     <div className="wipe-row"><div><strong>Wipe all data</strong><span>Erase encrypted records and the vault key from this device.</span></div><button className="wipe-button" onClick={wipe}>Wipe all data</button></div><p className="recovery-warning settings-warning"><strong>There is no recovery option.</strong> If you forget your passphrase, your encrypted data cannot be recovered.</p>
   </section>
 }

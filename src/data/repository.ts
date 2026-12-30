@@ -1,5 +1,5 @@
 import { ACCOUNT_NAMES, database, type AccountName, type AccountRecord, type BudgetRecord, type PlanningSettingsRecord, type RecurringBillRecord, type SavingsGoalRecord, type StoredRecord, type TransactionRecord } from './database'
-import { activateVaultKey, createVaultMaterial, decryptRecord, encryptRecord, isVaultUnlocked, lockVaultKey, unwrapVaultKey, wrapActiveKey, type VaultMetadata } from './crypto'
+import { activateVaultKey, createVaultMaterial, decryptRecord, decryptRecordWithKey, encryptRecord, isVaultUnlocked, lockVaultKey, unwrapVaultKey, wrapActiveKey, type VaultMetadata } from './crypto'
 
 // All IndexedDB reads and writes belong in this module. Application filters run after decryption.
 function assertNgwee(amount: number): void {
@@ -36,6 +36,46 @@ async function encryptCollection<T extends object>(records: T[]): Promise<Stored
 export interface SecurityStatus {
   hasVault: boolean
   hasLegacyData: boolean
+}
+
+export interface EncryptedBackup {
+  format: 'budget-tracker-encrypted-backup'
+  version: 1
+  createdAt: string
+  vault: VaultMetadata
+  records: {
+    accounts: StoredRecord[]
+    transactions: StoredRecord[]
+    budgets: StoredRecord[]
+    recurringBills: StoredRecord[]
+    savingsGoals: StoredRecord[]
+    planning: StoredRecord[]
+  }
+}
+
+function base64ByteLength(value: unknown): number | null {
+  if (typeof value !== 'string' || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value)) return null
+  return Math.floor(value.length * 3 / 4) - (value.endsWith('==') ? 2 : value.endsWith('=') ? 1 : 0)
+}
+
+function validateBackupShape(value: unknown): asserts value is EncryptedBackup {
+  if (!value || typeof value !== 'object') throw new Error('This is not a Budget Tracker backup file.')
+  const backup = value as Partial<EncryptedBackup>
+  const vault = backup.vault
+  if (backup.format !== 'budget-tracker-encrypted-backup' || backup.version !== 1 || typeof backup.createdAt !== 'string' || !Number.isFinite(Date.parse(backup.createdAt)) || !vault || vault.id !== 'main' || vault.version !== 1 || !Number.isSafeInteger(vault.iterations) || vault.iterations < 600_000 || vault.iterations > 10_000_000 || base64ByteLength(vault.salt) !== 16 || base64ByteLength(vault.wrappedIv) !== 12 || base64ByteLength(vault.wrappedKey) !== 48) {
+    throw new Error('This backup file is damaged or uses an unsupported format.')
+  }
+  const collections = ['accounts', 'transactions', 'budgets', 'recurringBills', 'savingsGoals', 'planning'] as const
+  if (!backup.records || typeof backup.records !== 'object') throw new Error('This backup is missing encrypted records.')
+  for (const collection of collections) {
+    const records = backup.records[collection]
+    if (!Array.isArray(records) || records.length > 100_000) throw new Error('This backup has an invalid record list.')
+    for (const record of records) {
+      if (!record || typeof record !== 'object' || (record.id !== undefined && (!Number.isSafeInteger(record.id) || record.id < 1)) || Object.keys(record).some((key) => !['id', 'iv', 'ciphertext'].includes(key)) || base64ByteLength(record.iv) !== 12 || (base64ByteLength(record.ciphertext) ?? 0) < 16) {
+        throw new Error('This backup contains an invalid encrypted record.')
+      }
+    }
+  }
 }
 
 export const repository = {
@@ -131,6 +171,49 @@ export const repository = {
     } finally {
       lockVaultKey()
     }
+  },
+
+  async exportBackup(): Promise<EncryptedBackup> {
+    requireUnlocked()
+    const [vault, accounts, transactions, budgets, recurringBills, savingsGoals, planning] = await Promise.all([
+      database.vault.get('main'), database.accounts.toArray(), database.transactions.toArray(), database.budgets.toArray(), database.recurringBills.toArray(), database.savingsGoals.toArray(), database.planning.toArray(),
+    ])
+    if (!vault) throw new Error('The vault key is missing.')
+    return {
+      format: 'budget-tracker-encrypted-backup', version: 1, createdAt: new Date().toISOString(), vault: vault as VaultMetadata,
+      records: { accounts, transactions, budgets, recurringBills, savingsGoals, planning },
+    }
+  },
+
+  async restoreBackup(value: unknown, passphrase: string): Promise<void> {
+    requireUnlocked()
+    validateBackupShape(value)
+    const backup = value
+    const importedKey = await unwrapVaultKey(passphrase, backup.vault)
+    const collections = Object.values(backup.records)
+    try {
+      await Promise.all(collections.flatMap((records) => records.map((record) => decryptRecordWithKey(record, importedKey.key))))
+    } catch {
+      importedKey.rawKey.fill(0)
+      throw new Error('This backup could not be verified. Nothing was replaced.')
+    }
+    importedKey.rawKey.fill(0)
+    await database.transaction('rw', [database.accounts, database.transactions, database.budgets, database.recurringBills, database.savingsGoals, database.planning, database.vault], async () => {
+      await database.accounts.clear()
+      await database.transactions.clear()
+      await database.budgets.clear()
+      await database.recurringBills.clear()
+      await database.savingsGoals.clear()
+      await database.planning.clear()
+      if (backup.records.accounts.length) await database.accounts.bulkAdd(backup.records.accounts)
+      if (backup.records.transactions.length) await database.transactions.bulkAdd(backup.records.transactions)
+      if (backup.records.budgets.length) await database.budgets.bulkAdd(backup.records.budgets)
+      if (backup.records.recurringBills.length) await database.recurringBills.bulkAdd(backup.records.recurringBills)
+      if (backup.records.savingsGoals.length) await database.savingsGoals.bulkAdd(backup.records.savingsGoals)
+      if (backup.records.planning.length) await database.planning.bulkAdd(backup.records.planning)
+      await database.vault.put(backup.vault)
+    })
+    lockVaultKey()
   },
 
   async listAccounts(): Promise<AccountRecord[]> {

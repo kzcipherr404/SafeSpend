@@ -12,8 +12,8 @@ const config: UserConfig & { test: { environment: string; setupFiles: string[]; 
   plugins: [
     react(),
     VitePWA({
-      registerType: 'autoUpdate',
-      includeAssets: ['favicon.svg'],
+      registerType: 'prompt',
+      includeAssets: ['favicon.svg', 'app-icon-192.svg', 'app-icon-512.svg', 'app-icon-maskable.svg'],
       manifest: {
         name: 'Budget Tracker Zambia',
         short_name: 'Budget',
@@ -22,7 +22,11 @@ const config: UserConfig & { test: { environment: string; setupFiles: string[]; 
         background_color: '#f7f8f5',
         display: 'standalone',
         start_url: base,
-        icons: [{ src: 'favicon.svg', sizes: 'any', type: 'image/svg+xml', purpose: 'any maskable' }],
+        icons: [
+          { src: 'app-icon-192.svg', sizes: '192x192', type: 'image/svg+xml', purpose: 'any' },
+          { src: 'app-icon-512.svg', sizes: '512x512', type: 'image/svg+xml', purpose: 'any' },
+          { src: 'app-icon-maskable.svg', sizes: '512x512', type: 'image/svg+xml', purpose: 'maskable' },
+        ],
       },
     }),
   ],

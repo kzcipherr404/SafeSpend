@@ -108,8 +108,12 @@ export async function encryptRecord(value: unknown): Promise<EncryptedPayload> {
 
 export async function decryptRecord<T>(payload: EncryptedPayload): Promise<T> {
   if (!activeKey) throw new Error('Unlock the vault first.')
+  return decryptRecordWithKey<T>(payload, activeKey)
+}
+
+export async function decryptRecordWithKey<T>(payload: EncryptedPayload, key: CryptoKey): Promise<T> {
   try {
-    const plaintext = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromBase64(payload.iv) }, activeKey, fromBase64(payload.ciphertext))
+    const plaintext = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromBase64(payload.iv) }, key, fromBase64(payload.ciphertext))
     return JSON.parse(decoder.decode(plaintext)) as T
   } catch {
     throw new Error('Encrypted data failed authentication. The record may be damaged or altered.')
