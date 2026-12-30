@@ -1,5 +1,5 @@
 import { ACCOUNT_NAMES, database, type AccountName, type AccountRecord, type BudgetRecord, type PlanningSettingsRecord, type RecurringBillRecord, type SavingsGoalRecord, type StoredRecord, type TransactionRecord } from './database'
-import { activateVaultKey, createVaultMaterial, decryptRecord, decryptRecordWithKey, encryptRecord, isVaultUnlocked, lockVaultKey, unwrapVaultKey, wrapActiveKey, type VaultMetadata } from './crypto'
+import { activateVaultKey, createVaultMaterial, decryptRecord, decryptRecordWithKey, encryptRecord, encryptRecordWithKey, isVaultUnlocked, lockVaultKey, recordAdditionalData, unwrapVaultKey, wrapActiveKey, type VaultMetadata } from './crypto'
 
 // All IndexedDB reads and writes belong in this module. Application filters run after decryption.
 function assertNgwee(amount: number): void {
@@ -19,14 +19,51 @@ function validateTransaction(record: TransactionRecord): void {
 }
 
 async function seal<T extends object>(record: T): Promise<StoredRecord> {
-  const { id, ...payload } = record as T & { id?: number }
-  const encrypted = await encryptRecord(payload)
-  return id === undefined ? encrypted : { id, ...encrypted }
+  const { id, uuid, updatedAt: _updatedAt, deletedAt, ...payload } = record as T & { id?: number; uuid?: string; updatedAt?: string; deletedAt?: string | null }
+  const metadata = { uuid: uuid ?? crypto.randomUUID(), updatedAt: new Date().toISOString(), deletedAt: deletedAt ?? null }
+  const encrypted = await encryptRecord({ ...payload, ...metadata }, recordAdditionalData(metadata.uuid, metadata.updatedAt, metadata.deletedAt))
+  return { ...(id === undefined ? {} : { id }), ...metadata, ...encrypted }
 }
 
 async function unseal<T>(record: StoredRecord): Promise<T & { id?: number }> {
-  const payload = await decryptRecord<T>(record)
+  if (!record.uuid || !record.updatedAt || record.deletedAt === undefined) throw new Error('Record metadata migration is required before reading this record.')
+  const metadata = { uuid: record.uuid, updatedAt: record.updatedAt, deletedAt: record.deletedAt }
+  const payload = await decryptRecord<T>(record, recordAdditionalData(metadata.uuid, metadata.updatedAt, metadata.deletedAt))
+  const inner = payload as T & { uuid?: string; updatedAt?: string; deletedAt?: string | null }
+  if (inner.uuid !== metadata.uuid || inner.updatedAt !== metadata.updatedAt || inner.deletedAt !== metadata.deletedAt) throw new Error('Record sync metadata did not authenticate.')
   return { ...payload, ...(record.id === undefined ? {} : { id: record.id }) }
+}
+
+type RecordTable = {
+  toArray(): Promise<StoredRecord[]>
+  bulkPut(records: StoredRecord[]): Promise<unknown>
+}
+
+async function migrateLegacyTable(table: RecordTable): Promise<void> {
+  const records = await table.toArray()
+  const migrated: StoredRecord[] = []
+  for (const record of records) {
+    if (record.uuid && record.updatedAt && record.deletedAt !== undefined) {
+      await unseal(record)
+      continue
+    }
+    const payload = await decryptRecord<Record<string, unknown>>(record)
+    migrated.push(await seal({ ...payload, ...(record.id === undefined ? {} : { id: record.id }) }))
+  }
+  if (migrated.length) await table.bulkPut(migrated)
+}
+
+async function migrateLegacySyncMetadata(): Promise<void> {
+  for (const table of [database.accounts, database.transactions, database.budgets, database.recurringBills, database.savingsGoals, database.planning]) {
+    await migrateLegacyTable(table)
+  }
+}
+
+async function softDelete(table: { get(id: number): Promise<StoredRecord | undefined>; put(record: StoredRecord): Promise<unknown> }, id: number): Promise<void> {
+  const stored = await table.get(id)
+  if (!stored) return
+  const record = await unseal<Record<string, unknown>>(stored)
+  await table.put(await seal({ ...record, id, deletedAt: new Date().toISOString() }))
 }
 
 async function encryptCollection<T extends object>(records: T[]): Promise<StoredRecord[]> {
@@ -40,7 +77,7 @@ export interface SecurityStatus {
 
 export interface EncryptedBackup {
   format: 'budget-tracker-encrypted-backup'
-  version: 1
+  version: 1 | 2
   createdAt: string
   vault: VaultMetadata
   records: {
@@ -62,7 +99,7 @@ function validateBackupShape(value: unknown): asserts value is EncryptedBackup {
   if (!value || typeof value !== 'object') throw new Error('This is not a Budgetwise backup file.')
   const backup = value as Partial<EncryptedBackup>
   const vault = backup.vault
-  if (backup.format !== 'budget-tracker-encrypted-backup' || backup.version !== 1 || typeof backup.createdAt !== 'string' || !Number.isFinite(Date.parse(backup.createdAt)) || !vault || vault.id !== 'main' || vault.version !== 1 || !Number.isSafeInteger(vault.iterations) || vault.iterations < 600_000 || vault.iterations > 10_000_000 || base64ByteLength(vault.salt) !== 16 || base64ByteLength(vault.wrappedIv) !== 12 || base64ByteLength(vault.wrappedKey) !== 48) {
+  if (backup.format !== 'budget-tracker-encrypted-backup' || (backup.version !== 1 && backup.version !== 2) || typeof backup.createdAt !== 'string' || !Number.isFinite(Date.parse(backup.createdAt)) || !vault || vault.id !== 'main' || vault.version !== 1 || !Number.isSafeInteger(vault.iterations) || vault.iterations < 600_000 || vault.iterations > 10_000_000 || base64ByteLength(vault.salt) !== 16 || base64ByteLength(vault.wrappedIv) !== 12 || base64ByteLength(vault.wrappedKey) !== 48) {
     throw new Error('This backup file is damaged or uses an unsupported format.')
   }
   const collections = ['accounts', 'transactions', 'budgets', 'recurringBills', 'savingsGoals', 'planning'] as const
@@ -70,9 +107,15 @@ function validateBackupShape(value: unknown): asserts value is EncryptedBackup {
   for (const collection of collections) {
     const records = backup.records[collection]
     if (!Array.isArray(records) || records.length > 20_000) throw new Error('This backup has an invalid record list.')
+    const uuids = new Set<string>()
     for (const record of records) {
-      if (!record || typeof record !== 'object' || (record.id !== undefined && (!Number.isSafeInteger(record.id) || record.id < 1)) || Object.keys(record).some((key) => !['id', 'iv', 'ciphertext'].includes(key)) || base64ByteLength(record.iv) !== 12 || (base64ByteLength(record.ciphertext) ?? 0) < 16) {
+      const hasSyncFields = typeof record?.uuid === 'string' && typeof record.updatedAt === 'string' && record.deletedAt !== undefined
+      if (!record || typeof record !== 'object' || (record.id !== undefined && (!Number.isSafeInteger(record.id) || record.id < 1)) || Object.keys(record).some((key) => !['id', 'iv', 'ciphertext', 'uuid', 'updatedAt', 'deletedAt'].includes(key)) || base64ByteLength(record.iv) !== 12 || (base64ByteLength(record.ciphertext) ?? 0) < 16 || (backup.version === 2 && (!hasSyncFields || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(record.uuid ?? '') || !Number.isFinite(Date.parse(record.updatedAt ?? '')) || (record.deletedAt !== null && (typeof record.deletedAt !== 'string' || !Number.isFinite(Date.parse(record.deletedAt))))))) {
         throw new Error('This backup contains an invalid encrypted record.')
+      }
+      if (backup.version === 2 && record.uuid) {
+        if (uuids.has(record.uuid)) throw new Error('This backup contains duplicate record UUIDs.')
+        uuids.add(record.uuid)
       }
     }
   }
@@ -145,6 +188,12 @@ export const repository = {
     if (!metadata) throw new Error('Set up a vault before unlocking.')
     const unwrapped = await unwrapVaultKey(passphrase, metadata as VaultMetadata)
     activateVaultKey(unwrapped.key, unwrapped.rawKey)
+    try {
+      await migrateLegacySyncMetadata()
+    } catch (error) {
+      lockVaultKey()
+      throw error
+    }
   },
 
   lock(): void {
@@ -180,7 +229,7 @@ export const repository = {
     ])
     if (!vault) throw new Error('The vault key is missing.')
     return {
-      format: 'budget-tracker-encrypted-backup', version: 1, createdAt: new Date().toISOString(), vault: vault as VaultMetadata,
+      format: 'budget-tracker-encrypted-backup', version: 2, createdAt: new Date().toISOString(), vault: vault as VaultMetadata,
       records: { accounts, transactions, budgets, recurringBills, savingsGoals, planning },
     }
   },
@@ -190,11 +239,25 @@ export const repository = {
     validateBackupShape(value)
     const backup = value
     const importedKey = await unwrapVaultKey(passphrase, backup.vault)
-    const collections = Object.values(backup.records)
+    const verifiedRecords: EncryptedBackup['records'] = { accounts: [], transactions: [], budgets: [], recurringBills: [], savingsGoals: [], planning: [] }
+    const collections = Object.keys(backup.records) as Array<keyof EncryptedBackup['records']>
     try {
-      for (const records of collections) {
+      for (const collection of collections) {
+        const records = backup.records[collection]
         for (let offset = 0; offset < records.length; offset += 50) {
-          await Promise.all(records.slice(offset, offset + 50).map((record) => decryptRecordWithKey(record, importedKey.key)))
+          const batch = records.slice(offset, offset + 50)
+          for (const record of batch) {
+            if (backup.version === 2) {
+              const payload = await decryptRecordWithKey<Record<string, unknown>>(record, importedKey.key, recordAdditionalData(record.uuid!, record.updatedAt!, record.deletedAt!))
+              if (payload.uuid !== record.uuid || payload.updatedAt !== record.updatedAt || payload.deletedAt !== record.deletedAt) throw new Error('Sync metadata does not match encrypted record.')
+              verifiedRecords[collection].push(record)
+            } else {
+              const payload = await decryptRecordWithKey<Record<string, unknown>>(record, importedKey.key)
+              const metadata = { uuid: crypto.randomUUID(), updatedAt: new Date().toISOString(), deletedAt: null }
+              const encrypted = await encryptRecordWithKey({ ...payload, ...metadata }, importedKey.key, recordAdditionalData(metadata.uuid, metadata.updatedAt, metadata.deletedAt))
+              verifiedRecords[collection].push({ ...(record.id === undefined ? {} : { id: record.id }), ...metadata, ...encrypted })
+            }
+          }
         }
       }
     } catch {
@@ -209,12 +272,12 @@ export const repository = {
       await database.recurringBills.clear()
       await database.savingsGoals.clear()
       await database.planning.clear()
-      if (backup.records.accounts.length) await database.accounts.bulkAdd(backup.records.accounts)
-      if (backup.records.transactions.length) await database.transactions.bulkAdd(backup.records.transactions)
-      if (backup.records.budgets.length) await database.budgets.bulkAdd(backup.records.budgets)
-      if (backup.records.recurringBills.length) await database.recurringBills.bulkAdd(backup.records.recurringBills)
-      if (backup.records.savingsGoals.length) await database.savingsGoals.bulkAdd(backup.records.savingsGoals)
-      if (backup.records.planning.length) await database.planning.bulkAdd(backup.records.planning)
+      if (verifiedRecords.accounts.length) await database.accounts.bulkAdd(verifiedRecords.accounts)
+      if (verifiedRecords.transactions.length) await database.transactions.bulkAdd(verifiedRecords.transactions)
+      if (verifiedRecords.budgets.length) await database.budgets.bulkAdd(verifiedRecords.budgets)
+      if (verifiedRecords.recurringBills.length) await database.recurringBills.bulkAdd(verifiedRecords.recurringBills)
+      if (verifiedRecords.savingsGoals.length) await database.savingsGoals.bulkAdd(verifiedRecords.savingsGoals)
+      if (verifiedRecords.planning.length) await database.planning.bulkAdd(verifiedRecords.planning)
       await database.vault.put(backup.vault)
     })
     lockVaultKey()
@@ -223,7 +286,7 @@ export const repository = {
   async listAccounts(): Promise<AccountRecord[]> {
     requireUnlocked()
     const records = await database.accounts.toArray()
-    return Promise.all(records.map((record) => unseal<AccountRecord>(record)))
+    return Promise.all(records.filter((record) => !record.deletedAt).map((record) => unseal<AccountRecord>(record)))
   },
 
   async updateAccountOpeningBalance(id: number, name: AccountName, openingBalanceNgwee: number): Promise<number> {
@@ -239,7 +302,7 @@ export const repository = {
   async listTransactions(): Promise<TransactionRecord[]> {
     requireUnlocked()
     const records = await database.transactions.toArray()
-    const decrypted = await Promise.all(records.map((record) => unseal<TransactionRecord>(record)))
+    const decrypted = await Promise.all(records.filter((record) => !record.deletedAt).map((record) => unseal<TransactionRecord>(record)))
     return decrypted.sort((left, right) => right.occurredAt.localeCompare(left.occurredAt))
   },
 
@@ -266,13 +329,13 @@ export const repository = {
 
   async deleteTransaction(id: number): Promise<void> {
     requireUnlocked()
-    return database.transactions.delete(id)
+    await softDelete(database.transactions, id)
   },
 
   async listBudgets(): Promise<BudgetRecord[]> {
     requireUnlocked()
     const records = await database.budgets.toArray()
-    const decrypted = await Promise.all(records.map((record) => unseal<BudgetRecord>(record)))
+    const decrypted = await Promise.all(records.filter((record) => !record.deletedAt).map((record) => unseal<BudgetRecord>(record)))
     return decrypted.map((record) => ({ ...record, month: record.month ?? new Date().toISOString().slice(0, 7) }))
   },
 
@@ -290,13 +353,13 @@ export const repository = {
 
   async deleteBudget(id: number): Promise<void> {
     requireUnlocked()
-    await database.budgets.delete(id)
+    await softDelete(database.budgets, id)
   },
 
   async listRecurringBills(): Promise<RecurringBillRecord[]> {
     requireUnlocked()
     const records = await database.recurringBills.toArray()
-    return Promise.all(records.map((record) => unseal<RecurringBillRecord>(record)))
+    return Promise.all(records.filter((record) => !record.deletedAt).map((record) => unseal<RecurringBillRecord>(record)))
   },
 
   async addRecurringBill(record: RecurringBillRecord): Promise<number | undefined> {
@@ -313,13 +376,13 @@ export const repository = {
 
   async deleteRecurringBill(id: number): Promise<void> {
     requireUnlocked()
-    await database.recurringBills.delete(id)
+    await softDelete(database.recurringBills, id)
   },
 
   async listSavingsGoals(): Promise<SavingsGoalRecord[]> {
     requireUnlocked()
     const records = await database.savingsGoals.toArray()
-    return Promise.all(records.map((record) => unseal<SavingsGoalRecord>(record)))
+    return Promise.all(records.filter((record) => !record.deletedAt).map((record) => unseal<SavingsGoalRecord>(record)))
   },
 
   async addSavingsGoal(record: SavingsGoalRecord): Promise<number | undefined> {
@@ -340,18 +403,20 @@ export const repository = {
 
   async deleteSavingsGoal(id: number): Promise<void> {
     requireUnlocked()
-    await database.savingsGoals.delete(id)
+    await softDelete(database.savingsGoals, id)
   },
 
   async getPlanningSettings(): Promise<PlanningSettingsRecord> {
     requireUnlocked()
     const record = await database.planning.get(1)
-    return record ? unseal<PlanningSettingsRecord>(record) : { id: 1, nextIncomeDate: '' }
+    return record && !record.deletedAt ? unseal<PlanningSettingsRecord>(record) : { id: 1, nextIncomeDate: '' }
   },
 
   async savePlanningSettings(nextIncomeDate: string): Promise<void> {
     requireUnlocked()
     if (nextIncomeDate && !/^\d{4}-\d{2}-\d{2}$/.test(nextIncomeDate)) throw new RangeError('Choose a valid next income date.')
-    await database.planning.put({ ...await seal({ id: 1, nextIncomeDate }), id: 1 })
+    const existing = await database.planning.get(1)
+    const current = existing ? await unseal<PlanningSettingsRecord>(existing) : null
+    await database.planning.put({ ...await seal({ ...current, id: 1, nextIncomeDate, deletedAt: null }), id: 1 })
   },
 }

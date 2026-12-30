@@ -36,7 +36,9 @@ Create a Pages project connected to this repository with build command `npm ci &
 
 ## Local data and backup
 
-The random AES-GCM data key is wrapped with a PBKDF2-SHA-256 key using a random salt and 600,000 iterations. The passphrase and unwrapped data key are kept out of IndexedDB. A backup contains encrypted records and the wrapped key metadata; restoring requires the backup’s passphrase. A forgotten passphrase cannot be recovered. Each browser/device keeps a separate local vault unless the user exports and imports a backup.
+The random AES-GCM data key is wrapped with a PBKDF2-SHA-256 key using a random salt and 600,000 iterations. The passphrase and unwrapped data key are kept out of IndexedDB. Each stored business record has a stable UUID plus `updatedAt` and `deletedAt` sync metadata. The metadata is authenticated as AES-GCM additional data; financial payloads stay encrypted. Deletes retain tombstones. Local numeric IDs remain for same-device account links. Balances are derived from opening balances and transactions, not stored as synced totals.
+
+Backup export writes format v2 with the sync fields. Import also accepts v1 backups and upgrades their records after verifying the backup passphrase. A backup contains encrypted record payloads and wrapped key metadata; restoring requires the backup’s passphrase. A forgotten passphrase cannot be recovered. Each browser/device keeps a separate local vault unless the user exports and imports a backup. Automatic Supabase sync is not configured in this local-data phase.
 
 ## Security checks
 

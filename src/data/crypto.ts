@@ -99,21 +99,29 @@ export async function wrapActiveKey(passphrase: string): Promise<VaultMetadata> 
   return { id: 'main', version: 1, iterations: ITERATIONS, salt: toBase64(salt), wrappedIv: toBase64(wrappedIv), wrappedKey: toBase64(new Uint8Array(wrapped)) }
 }
 
-export async function encryptRecord(value: unknown): Promise<EncryptedPayload> {
+export function recordAdditionalData(uuid: string, updatedAt: string, deletedAt: string | null): Uint8Array {
+  return encoder.encode(`${uuid}\n${updatedAt}\n${deletedAt ?? ''}`)
+}
+
+export async function encryptRecord(value: unknown, additionalData?: Uint8Array): Promise<EncryptedPayload> {
   if (!activeKey) throw new Error('Unlock the vault first.')
+  return encryptRecordWithKey(value, activeKey, additionalData)
+}
+
+export async function encryptRecordWithKey(value: unknown, key: CryptoKey, additionalData?: Uint8Array): Promise<EncryptedPayload> {
   const iv = crypto.getRandomValues(new Uint8Array(IV_BYTES))
-  const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, activeKey, encoder.encode(JSON.stringify(value)))
+  const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, ...(additionalData ? { additionalData } : {}) }, key, encoder.encode(JSON.stringify(value)))
   return { iv: toBase64(iv), ciphertext: toBase64(new Uint8Array(ciphertext)) }
 }
 
-export async function decryptRecord<T>(payload: EncryptedPayload): Promise<T> {
+export async function decryptRecord<T>(payload: EncryptedPayload, additionalData?: Uint8Array): Promise<T> {
   if (!activeKey) throw new Error('Unlock the vault first.')
-  return decryptRecordWithKey<T>(payload, activeKey)
+  return decryptRecordWithKey<T>(payload, activeKey, additionalData)
 }
 
-export async function decryptRecordWithKey<T>(payload: EncryptedPayload, key: CryptoKey): Promise<T> {
+export async function decryptRecordWithKey<T>(payload: EncryptedPayload, key: CryptoKey, additionalData?: Uint8Array): Promise<T> {
   try {
-    const plaintext = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromBase64(payload.iv) }, key, fromBase64(payload.ciphertext))
+    const plaintext = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromBase64(payload.iv), ...(additionalData ? { additionalData } : {}) }, key, fromBase64(payload.ciphertext))
     return JSON.parse(decoder.decode(plaintext)) as T
   } catch {
     throw new Error('Encrypted data failed authentication. The record may be damaged or altered.')

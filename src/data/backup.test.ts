@@ -1,4 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { decryptRecord, decryptRecordWithKey, encryptRecord, encryptRecordWithKey, recordAdditionalData, unwrapVaultKey } from './crypto'
+import type { StoredRecord } from './database'
 
 const { database } = vi.hoisted(() => {
   const table = () => {
@@ -10,6 +12,12 @@ const { database } = vi.hoisted(() => {
       async count() { return rows.size },
       async clear() { rows.clear() },
       async bulkAdd(records: Record<string, unknown>[]) {
+        for (const record of records) {
+          const id = typeof record.id === 'number' || typeof record.id === 'string' ? record.id : nextId++
+          rows.set(id, { ...record, id })
+        }
+      },
+      async bulkPut(records: Record<string, unknown>[]) {
         for (const record of records) {
           const id = typeof record.id === 'number' || typeof record.id === 'string' ? record.id : nextId++
           rows.set(id, { ...record, id })
@@ -79,6 +87,90 @@ describe('encrypted backup and restore', () => {
     const encrypted = tampered.records.transactions[0]
     encrypted.ciphertext = `${encrypted.ciphertext.slice(0, -4)}AAAA`
     await expect(repository.restoreBackup(tampered, 'backup passphrase')).rejects.toThrow('This backup could not be verified. Nothing was replaced.')
+    const changedMetadata = structuredClone(backup)
+    changedMetadata.records.transactions[0].deletedAt = '2026-12-31T00:00:00.000Z'
+    await expect(repository.restoreBackup(changedMetadata, 'backup passphrase')).rejects.toThrow('This backup could not be verified. Nothing was replaced.')
     expect((await repository.listTransactions()).map((item) => item.payee)).toEqual(['Original payee', 'Current payee'])
+  })
+
+  it('migrates encrypted v4 rows without changing their financial contents', async () => {
+    await repository.setupVault('migration passphrase')
+    await repository.addTransaction(purchase('Preserved payee'))
+    await repository.addBudget({ name: 'Food', category: 'Food', month: '2026-12', limitNgwee: 350_000 })
+    await repository.addRecurringBill({ name: 'Power', amountNgwee: 42_500, dueDate: '2026-12-28', frequency: 'monthly', accountId: 4, paid: false })
+    await repository.addSavingsGoal({ name: 'Rainy day', targetNgwee: 900_000, savedNgwee: 125_000, setAsideNgwee: 25_000 })
+    await repository.savePlanningSettings('2027-01-15')
+    const tables = [database.accounts, database.transactions, database.budgets, database.recurringBills, database.savingsGoals, database.planning]
+    for (const table of tables) {
+      const records = await table.toArray() as unknown as StoredRecord[]
+      for (const record of records) {
+        const metadata = { uuid: record.uuid!, updatedAt: record.updatedAt!, deletedAt: record.deletedAt! }
+        const payload = await decryptRecord<Record<string, unknown>>(record, recordAdditionalData(metadata.uuid, metadata.updatedAt, metadata.deletedAt))
+        const { uuid: _uuid, updatedAt: _updatedAt, deletedAt: _deletedAt, ...oldPayload } = payload
+        const legacyCiphertext = await encryptRecord(oldPayload)
+        await table.put({ ...(record.id === undefined ? {} : { id: record.id }), ...legacyCiphertext })
+      }
+    }
+
+    repository.lock()
+    await repository.unlock('migration passphrase')
+    const transactions = await repository.listTransactions()
+    const accounts = await repository.listAccounts()
+    expect(transactions).toHaveLength(1)
+    expect(transactions[0]).toMatchObject({ amountNgwee: 12_345, feeNgwee: 100, payee: 'Preserved payee', note: 'local record', occurredAt: '2026-12-20' })
+    expect(await repository.listBudgets()).toMatchObject([{ category: 'Food', limitNgwee: 350_000 }])
+    expect(await repository.listRecurringBills()).toMatchObject([{ name: 'Power', amountNgwee: 42_500 }])
+    expect(await repository.listSavingsGoals()).toMatchObject([{ name: 'Rainy day', savedNgwee: 125_000 }])
+    expect(await repository.getPlanningSettings()).toMatchObject({ nextIncomeDate: '2027-01-15' })
+    const allRecords = [...transactions, ...accounts, ...await repository.listBudgets(), ...await repository.listRecurringBills(), ...await repository.listSavingsGoals(), await repository.getPlanningSettings()]
+    expect(new Set(allRecords.map((item) => item.uuid)).size).toBe(allRecords.length)
+    for (const item of allRecords) {
+      expect(item.uuid).toMatch(/^[0-9a-f-]{36}$/i)
+      expect(item.updatedAt).toBeTruthy()
+      expect(item.deletedAt).toBeNull()
+    }
+  })
+
+  it('imports a v1 encrypted backup and upgrades it to sync-ready records', async () => {
+    await repository.setupVault('legacy backup passphrase')
+    await repository.addTransaction(purchase('Legacy backup payee'))
+    const current = await repository.exportBackup()
+    const dataKey = await unwrapVaultKey('legacy backup passphrase', current.vault)
+    const legacy = structuredClone(current)
+    legacy.version = 1
+    for (const collection of Object.keys(legacy.records) as Array<keyof typeof legacy.records>) {
+      legacy.records[collection] = await Promise.all(legacy.records[collection].map(async (record) => {
+        const payload = await decryptRecordWithKey<Record<string, unknown>>(record, dataKey.key, recordAdditionalData(record.uuid!, record.updatedAt!, record.deletedAt!))
+        const { uuid: _uuid, updatedAt: _updatedAt, deletedAt: _deletedAt, ...oldPayload } = payload
+        const oldCiphertext = await encryptRecordWithKey(oldPayload, dataKey.key)
+        return { ...(record.id === undefined ? {} : { id: record.id }), ...oldCiphertext }
+      }))
+    }
+    dataKey.rawKey.fill(0)
+    await repository.wipeAllData()
+    await repository.setupVault('receiving device passphrase')
+
+    await repository.restoreBackup(legacy, 'legacy backup passphrase')
+    await repository.unlock('legacy backup passphrase')
+    const restored = await repository.listTransactions()
+    expect(restored).toHaveLength(1)
+    expect(restored[0].payee).toBe('Legacy backup payee')
+    expect(restored[0].uuid).toMatch(/^[0-9a-f-]{36}$/i)
+  })
+
+  it('soft deletes records with an updated tombstone while hiding them from active lists', async () => {
+    await repository.setupVault('soft delete passphrase')
+    const id = await repository.addTransaction(purchase('Deleted payee'))
+    const before = (await database.transactions.toArray())[0] as unknown as StoredRecord
+    expect(before.uuid).toMatch(/^[0-9a-f-]{36}$/i)
+    expect(before.deletedAt).toBeNull()
+
+    await repository.deleteTransaction(id!)
+    expect(await repository.listTransactions()).toHaveLength(0)
+    const [after] = await database.transactions.toArray() as unknown as StoredRecord[]
+    expect(after.uuid).toBe(before.uuid)
+    expect(after.deletedAt).not.toBeNull()
+    expect(after.updatedAt).not.toBe(before.updatedAt)
+    expect((await repository.exportBackup()).records.transactions).toHaveLength(1)
   })
 })

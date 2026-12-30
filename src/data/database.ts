@@ -5,13 +5,19 @@ export const ACCOUNT_NAMES = ['Airtel Money', 'MTN MoMo', 'Zamtel', 'Cash', 'Ban
 export type AccountName = (typeof ACCOUNT_NAMES)[number]
 export type TransactionKind = 'income' | 'expense' | 'transfer'
 
-export interface AccountRecord {
+export interface SyncFields {
+  uuid?: string
+  updatedAt?: string
+  deletedAt?: string | null
+}
+
+export interface AccountRecord extends SyncFields {
   id?: number
   name: AccountName
   openingBalanceNgwee: number
 }
 
-export interface TransactionRecord {
+export interface TransactionRecord extends SyncFields {
   id?: number
   amountNgwee: number
   feeNgwee: number
@@ -26,7 +32,7 @@ export interface TransactionRecord {
   reportedBalanceNgwee?: number
 }
 
-export interface BudgetRecord {
+export interface BudgetRecord extends SyncFields {
   id?: number
   name: string
   limitNgwee: number
@@ -36,7 +42,7 @@ export interface BudgetRecord {
 
 export type BillFrequency = 'weekly' | 'monthly' | 'yearly'
 
-export interface RecurringBillRecord {
+export interface RecurringBillRecord extends SyncFields {
   id?: number
   name: string
   amountNgwee: number
@@ -46,7 +52,7 @@ export interface RecurringBillRecord {
   paid: boolean
 }
 
-export interface SavingsGoalRecord {
+export interface SavingsGoalRecord extends SyncFields {
   id?: number
   name: string
   targetNgwee: number
@@ -54,13 +60,16 @@ export interface SavingsGoalRecord {
   setAsideNgwee: number
 }
 
-export interface PlanningSettingsRecord {
+export interface PlanningSettingsRecord extends SyncFields {
   id?: number
   nextIncomeDate: string
 }
 
 export interface StoredRecord extends EncryptedPayload {
   id?: number
+  uuid?: string
+  updatedAt?: string
+  deletedAt?: string | null
 }
 
 class BudgetDatabase extends Dexie {
@@ -96,6 +105,15 @@ class BudgetDatabase extends Dexie {
       recurringBills: '++id',
       savingsGoals: '++id',
       planning: '++id',
+      vault: '&id',
+    })
+    this.version(5).stores({
+      accounts: '++id, &uuid, updatedAt, deletedAt',
+      transactions: '++id, &uuid, updatedAt, deletedAt',
+      budgets: '++id, &uuid, updatedAt, deletedAt',
+      recurringBills: '++id, &uuid, updatedAt, deletedAt',
+      savingsGoals: '++id, &uuid, updatedAt, deletedAt',
+      planning: '++id, &uuid, updatedAt, deletedAt',
       vault: '&id',
     })
   }
