@@ -44,39 +44,3 @@ create policy "users manage only their wrapped data key"
   on public.wrapped_data_keys for all to authenticated
   using ((select auth.uid()) = user_id)
   with check ((select auth.uid()) = user_id);
-
--- MFA is optional. If a user has verified a factor, every data/key operation
--- requires an AAL2 session. Users without a verified factor may use AAL1.
-create policy "verified MFA users require AAL2 for records"
-  on public.encrypted_records as restrictive for all to authenticated
-  using (
-    array[(select auth.jwt()->>'aal')] <@ (
-      select case when count(id) > 0 then array['aal2'] else array['aal1', 'aal2'] end
-      from auth.mfa_factors
-      where user_id = (select auth.uid()) and status = 'verified'
-    )
-  )
-  with check (
-    array[(select auth.jwt()->>'aal')] <@ (
-      select case when count(id) > 0 then array['aal2'] else array['aal1', 'aal2'] end
-      from auth.mfa_factors
-      where user_id = (select auth.uid()) and status = 'verified'
-    )
-  );
-
-create policy "verified MFA users require AAL2 for wrapped keys"
-  on public.wrapped_data_keys as restrictive for all to authenticated
-  using (
-    array[(select auth.jwt()->>'aal')] <@ (
-      select case when count(id) > 0 then array['aal2'] else array['aal1', 'aal2'] end
-      from auth.mfa_factors
-      where user_id = (select auth.uid()) and status = 'verified'
-    )
-  )
-  with check (
-    array[(select auth.jwt()->>'aal')] <@ (
-      select case when count(id) > 0 then array['aal2'] else array['aal1', 'aal2'] end
-      from auth.mfa_factors
-      where user_id = (select auth.uid()) and status = 'verified'
-    )
-  );

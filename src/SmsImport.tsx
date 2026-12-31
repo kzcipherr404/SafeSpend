@@ -24,13 +24,21 @@ export interface ImportRow {
 
 const categories = ['Food & groceries', 'Transport', 'Airtime & data', 'Bills', 'Shopping', 'Health', 'Income', 'Other', 'Transfer']
 
-function duplicateKey(row: Pick<ImportRow, 'externalId' | 'kind' | 'amount'>): string | null {
-  const amountNgwee = parseMoneyToNgwee(row.amount)
-  return row.externalId && amountNgwee !== null ? `${row.externalId.toUpperCase()}|${row.kind}|${amountNgwee}` : null
+function normalizedProvider(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9]/g, '')
+}
+
+function duplicateKey(provider: string | undefined, externalId: string | undefined): string | null {
+  return provider && externalId ? `${normalizedProvider(provider)}|${externalId.trim().toUpperCase()}` : null
 }
 
 export function makeRows(results: SmsParseResult[], accounts: AccountRecord[], existing: TransactionRecord[]): ImportRow[] {
-  const seen = new Set(existing.filter((item) => item.externalId).map((item) => `${item.externalId?.toUpperCase()}|${item.kind}|${item.amountNgwee}`))
+  const providerByAccount = new Map(accounts.map((account) => [account.id, normalizedProvider(account.name)]))
+  const seen = new Set(existing.flatMap((item) => {
+    const key = duplicateKey(providerByAccount.get(item.accountId), item.externalId)
+    return key ? [key] : []
+  }))
+  const imported = new Set<string>()
   const rows = results.map((parsed, index): ImportRow => {
     if (!parsed.recognized) return { key: `manual-${index}`, parsed, checked: false, duplicate: false, kind: 'expense', amount: '', fee: '0.00', payee: '', category: 'Other', accountId: '', toAccountId: '', occurredAt: '', note: '' }
     const account = accounts.find((item) => item.name === parsed.accountName)
@@ -42,8 +50,9 @@ export function makeRows(results: SmsParseResult[], accounts: AccountRecord[], e
       occurredAt: parsed.occurredAt ?? '', note: parsed.note, externalId: parsed.externalId,
       reportedBalanceNgwee: parsed.reportedBalanceNgwee,
     }
-    const key = duplicateKey(row)
-    row.duplicate = key !== null && seen.has(key)
+    const key = duplicateKey(parsed.provider, row.externalId)
+    row.duplicate = key !== null && (seen.has(key) || imported.has(key))
+    if (key && !row.duplicate) imported.add(key)
     if (key) seen.add(key)
     return row
   })
@@ -128,7 +137,7 @@ function SmsPreviewRow({ row, accounts, onChange }: { row: ImportRow; accounts: 
   const feeNgwee = parseMoneyToNgwee(row.fee)
   return <article className={`sms-preview-row ${row.checkExpected !== undefined ? 'needs-check' : ''} ${row.duplicate ? 'is-duplicate' : ''}`}>
     <div className="sms-preview-top"><label className="sms-include"><input type="checkbox" checked={row.checked && !row.duplicate} disabled={row.duplicate} onChange={(event) => onChange({ checked: event.target.checked })} /><span>{row.duplicate ? 'Duplicate' : row.checkExpected !== undefined ? 'Check this' : 'Include'}</span></label><span className="sms-provider">{parsed.provider}</span>{parsed.externalId && <code>{parsed.externalId}</code>}</div>
-    {row.duplicate && <p className="sms-warning">A message with this transaction ID, type, and amount is already in your records or this batch.</p>}
+    {row.duplicate && <p className="sms-warning">A message from this provider with the same transaction ID is already in your records or this batch.</p>}
     {row.checkExpected !== undefined && <p className="sms-warning">Check this: previous balance suggests {formatNgwee(row.checkExpected)}, but the message says {formatNgwee(row.reportedBalanceNgwee ?? 0)}.</p>}
     <div className="sms-edit-grid"><label className="form-field"><span>Type</span><select value={row.kind} onChange={(event) => onChange({ kind: event.target.value as TransactionKind })}><option value="income">Income</option><option value="expense">Expense</option><option value="transfer">Transfer</option></select></label><label className="form-field"><span>Amount (ZMW)</span><input inputMode="decimal" value={row.amount} onChange={(event) => onChange({ amount: event.target.value })} /></label><label className="form-field"><span>Fee (ZMW)</span><input inputMode="decimal" value={row.fee} onChange={(event) => onChange({ fee: event.target.value })} /></label><label className="form-field"><span>Account</span><select value={row.accountId} onChange={(event) => onChange({ accountId: event.target.value })}>{accounts.map((account) => <option key={account.id} value={account.id}>{account.name}</option>)}</select></label>{row.kind === 'transfer' && <label className="form-field"><span>To account</span><select value={row.toAccountId} onChange={(event) => onChange({ toAccountId: event.target.value })}>{accounts.map((account) => <option key={account.id} value={account.id}>{account.name}</option>)}</select></label>}<label className="form-field"><span>Payee</span><input value={row.payee} onChange={(event) => onChange({ payee: event.target.value })} /></label><label className="form-field"><span>Category</span><select value={row.category} onChange={(event) => onChange({ category: event.target.value })}>{categories.map((category) => <option key={category}>{category}</option>)}</select></label><label className="form-field"><span>Date and time</span><input type="datetime-local" step="1" value={row.occurredAt} onChange={(event) => onChange({ occurredAt: event.target.value })} /></label><label className="form-field"><span>Note</span><input value={row.note} onChange={(event) => onChange({ note: event.target.value })} /></label></div>
     {amountNgwee === null || feeNgwee === null || !row.occurredAt ? <p className="sms-warning">{feeNgwee === null ? 'Fee is not stated in this message; enter it manually.' : 'Add a valid date and amount before importing.'}</p> : null}

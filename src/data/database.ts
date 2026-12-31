@@ -9,6 +9,7 @@ export interface SyncFields {
   uuid?: string
   updatedAt?: string
   deletedAt?: string | null
+  remoteVersion?: number
 }
 
 export interface AccountRecord extends SyncFields {
@@ -70,6 +71,29 @@ export interface StoredRecord extends EncryptedPayload {
   uuid?: string
   updatedAt?: string
   deletedAt?: string | null
+  remoteVersion?: number
+}
+
+export type SyncCollection = 'accounts' | 'transactions' | 'budgets' | 'recurringBills' | 'savingsGoals' | 'planning'
+
+export interface SyncOutboxRecord extends EncryptedPayload {
+  id: string
+  collection: SyncCollection
+  baseVersion: number
+  updatedAt: string
+  deletedAt: string | null
+  queuedAt: string
+}
+
+export interface SyncConflictRecord extends EncryptedPayload {
+  id: string
+  originalUuid: string
+  collection: SyncCollection
+  createdAt: string
+  reason: 'stale-version' | 'delete-won' | 'duplicate-import'
+  updatedAt: string
+  deletedAt: string | null
+  remoteVersion: number
 }
 
 class BudgetDatabase extends Dexie {
@@ -80,6 +104,8 @@ class BudgetDatabase extends Dexie {
   savingsGoals!: EntityTable<StoredRecord, 'id'>
   planning!: EntityTable<StoredRecord, 'id'>
   vault!: EntityTable<VaultMetadata, 'id'>
+  syncOutbox!: EntityTable<SyncOutboxRecord, 'id'>
+  syncConflicts!: EntityTable<SyncConflictRecord, 'id'>
 
   constructor() {
     super('budget-tracker-zambia')
@@ -115,6 +141,17 @@ class BudgetDatabase extends Dexie {
       savingsGoals: '++id, &uuid, updatedAt, deletedAt',
       planning: '++id, &uuid, updatedAt, deletedAt',
       vault: '&id',
+    })
+    this.version(6).stores({
+      accounts: '++id, &uuid, updatedAt, deletedAt, remoteVersion',
+      transactions: '++id, &uuid, updatedAt, deletedAt, remoteVersion',
+      budgets: '++id, &uuid, updatedAt, deletedAt, remoteVersion',
+      recurringBills: '++id, &uuid, updatedAt, deletedAt, remoteVersion',
+      savingsGoals: '++id, &uuid, updatedAt, deletedAt, remoteVersion',
+      planning: '++id, &uuid, updatedAt, deletedAt, remoteVersion',
+      vault: '&id',
+      syncOutbox: '&id, collection, baseVersion, queuedAt',
+      syncConflicts: '&id, originalUuid, collection, createdAt',
     })
   }
 }

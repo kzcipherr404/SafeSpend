@@ -36,7 +36,7 @@ const { database } = vi.hoisted(() => {
       async delete(id: string | number) { rows.delete(id) },
     }
   }
-  const db = { accounts: table(), transactions: table(), budgets: table(), recurringBills: table(), savingsGoals: table(), planning: table(), vault: table(), async open() {}, async transaction(...args: unknown[]) { await (args.at(-1) as () => Promise<void>)() } }
+  const db = { accounts: table(), transactions: table(), budgets: table(), recurringBills: table(), savingsGoals: table(), planning: table(), vault: table(), syncOutbox: table(), syncConflicts: table(), async open() {}, async transaction(...args: unknown[]) { await (args.at(-1) as () => Promise<void>)() } }
   return { database: db }
 })
 
@@ -45,13 +45,65 @@ vi.mock('./database', () => ({
   database,
 }))
 
+const remote = vi.hoisted(() => ({ key: null as unknown, rows: new Map<string, Record<string, unknown>>(), online: true, failAfterCommit: false, timestamp: (value: unknown) => typeof value === 'string' ? value.replace(/Z$/, '+00:00') : value }))
+vi.mock('./supabase', () => ({
+  supabase: {
+    async getWrappedKey() { return remote.key },
+    async putWrappedKey(key: unknown) { remote.key = key },
+    async getEncryptedRecords() { if (!remote.online) throw new Error('offline'); return [...remote.rows.values()].map((row) => ({ ...row })) },
+    async syncEncryptedRecords(changes: Array<Record<string, unknown>>) {
+      if (!remote.online) throw new Error('offline')
+      const results = changes.map((change) => {
+        const current = remote.rows.get(String(change.id))
+        const base = Number(change.base_version)
+        if (!current && base === 0) {
+          const saved = { ...change, updated_at: remote.timestamp(change.updated_at), deleted_at: remote.timestamp(change.deleted_at), version: 1, server_sequence: remote.rows.size + 1, accepted: true }
+          remote.rows.set(String(change.id), saved)
+          return saved
+        }
+        if (current && base === Number(current.version)) {
+          const saved = { ...change, updated_at: remote.timestamp(change.updated_at), deleted_at: remote.timestamp(change.deleted_at), version: Number(current.version) + 1, server_sequence: remote.rows.size + 1, accepted: true }
+          remote.rows.set(String(change.id), saved)
+          return saved
+        }
+        return { ...(current ?? change), version: Number(current?.version ?? 0), server_sequence: Number(current?.server_sequence ?? 0), accepted: false }
+      })
+      if (remote.failAfterCommit) { remote.failAfterCommit = false; throw new Error('connection interrupted') }
+      return results
+    },
+  }
+}))
+
 import { repository } from './repository'
 
 const purchase = (payee: string) => ({ amountNgwee: 12_345, feeNgwee: 100, kind: 'expense' as const, category: 'Food', accountId: 4, payee, note: 'local record', occurredAt: '2026-12-20' })
 
+async function seedCloud(passphrase = 'two device sync passphrase') {
+  await repository.setupVault('device passphrase')
+  const wrapper = await repository.saveSyncPassphrase(passphrase)
+  remote.key = wrapper
+  const id = await repository.addTransaction(purchase('Shared base'))
+  const local = (await database.transactions.get(id!))!
+  await repository.syncEncryptedData()
+  return { id: id!, uuid: String(local.uuid), wrapper }
+}
+
+async function simulateRemoteEdit(uuid: string, passphrase: string, payee: string, updatedAt = new Date(Date.now() + 60_000).toISOString(), deletedAt: string | null = null) {
+  const row = remote.rows.get(uuid)!
+  const stored = await database.vault.get('main')
+  const key = await unwrapVaultKey(passphrase, stored as never)
+  const oldMeta = { uuid, updatedAt: new Date(String(row.updated_at)).toISOString(), deletedAt: row.deleted_at ? new Date(String(row.deleted_at)).toISOString() : null }
+  const payload = await decryptRecordWithKey<Record<string, unknown>>(row as never, key.key, recordAdditionalData(oldMeta.uuid, oldMeta.updatedAt, oldMeta.deletedAt))
+  const metadata = { uuid, updatedAt, deletedAt }
+  const ciphertext = await encryptRecordWithKey({ ...payload, payee, ...metadata }, key.key, recordAdditionalData(uuid, updatedAt, deletedAt))
+  key.rawKey.fill(0)
+  remote.rows.set(uuid, { ...row, ...ciphertext, updated_at: remote.timestamp(updatedAt), deleted_at: remote.timestamp(deletedAt), version: Number(row.version) + 1, server_sequence: Number(row.server_sequence) + 1 })
+}
+
 describe('encrypted backup and restore', () => {
   beforeEach(async () => {
-    await Promise.all([database.accounts.clear(), database.transactions.clear(), database.budgets.clear(), database.recurringBills.clear(), database.savingsGoals.clear(), database.planning.clear(), database.vault.clear()])
+    await Promise.all([database.accounts.clear(), database.transactions.clear(), database.budgets.clear(), database.recurringBills.clear(), database.savingsGoals.clear(), database.planning.clear(), database.vault.clear(), database.syncOutbox.clear(), database.syncConflicts.clear()])
+    remote.key = null; remote.rows.clear(); remote.online = true; remote.failAfterCommit = false
     repository.lock()
   })
 
@@ -206,5 +258,63 @@ describe('encrypted backup and restore', () => {
     changed[0].ciphertext = `${changed[0].ciphertext.slice(0, -4)}AAAA`
     await expect(repository.mergeRemoteSync('cloud sync passphrase', remoteWrapped, changed)).rejects.toThrow()
     expect((await repository.listTransactions()).map((item) => item.payee)).toEqual(['Keep this local payee'])
+  })
+
+  it('keeps offline local edits in the outbox and pushes them after reconnecting', async () => {
+    await seedCloud()
+    remote.online = false
+    const id = await repository.addTransaction(purchase('Saved while offline'))
+    expect(await database.syncOutbox.count()).toBeGreaterThan(0)
+    await expect(repository.syncEncryptedData()).rejects.toThrow('offline')
+    remote.online = true
+    await repository.syncEncryptedData()
+    expect(await database.syncOutbox.count()).toBe(0)
+    const local = await database.transactions.get(id!)
+    expect(remote.rows.has(String(local?.uuid))).toBe(true)
+  })
+
+  it('only requires a sync passphrase when creating or relinking a device key', async () => {
+    await repository.setupVault('local device passphrase')
+    expect(await repository.requiresSyncPassphrase()).toBe(true)
+    const sharedKey = await repository.saveSyncPassphrase('shared sync passphrase')
+    remote.key = sharedKey
+    expect(await repository.requiresSyncPassphrase()).toBe(false)
+    await repository.saveSyncPassphrase('different wrapper passphrase')
+    expect(await repository.requiresSyncPassphrase()).toBe(true)
+  })
+
+  it('keeps the latest edit and records the stale device copy for restore', async () => {
+    const { id, uuid } = await seedCloud()
+    await repository.updateTransaction(id, { ...purchase('Local last edit'), id })
+    await simulateRemoteEdit(uuid, 'two device sync passphrase', 'Other device edit', new Date(Date.now() - 60_000).toISOString())
+    await repository.syncEncryptedData()
+    expect((await repository.listTransactions()).find((item) => item.id === id)?.payee).toBe('Local last edit')
+    const conflicts = await repository.listSyncConflicts()
+    expect(conflicts).toHaveLength(1)
+    expect(conflicts[0].reason).toBe('stale-version')
+    await repository.restoreSyncConflict(conflicts[0].id)
+    expect((await repository.listTransactions()).find((item) => item.id === id)?.payee).toBe('Other device edit')
+  })
+
+  it('lets a tombstone beat a later edit and keeps the deleted record from reappearing', async () => {
+    const { id, uuid } = await seedCloud()
+    await repository.deleteTransaction(id)
+    await simulateRemoteEdit(uuid, 'two device sync passphrase', 'Edit from other device')
+    await repository.syncEncryptedData()
+    expect(await repository.listTransactions()).toHaveLength(0)
+    expect(remote.rows.get(uuid)?.deleted_at).not.toBeNull()
+    expect((await database.syncConflicts.toArray())).toHaveLength(1)
+  })
+
+  it('retains the outbox after an interrupted response and clears it on idempotent retry', async () => {
+    await seedCloud()
+    const id = await repository.addTransaction(purchase('Interrupted response'))
+    remote.failAfterCommit = true
+    await expect(repository.syncEncryptedData()).rejects.toThrow('connection interrupted')
+    expect(await database.syncOutbox.count()).toBeGreaterThan(0)
+    await repository.syncEncryptedData()
+    expect(await database.syncOutbox.count()).toBe(0)
+    expect((await repository.listTransactions()).find((item) => item.id === id)?.payee).toBe('Interrupted response')
+    expect(await database.syncConflicts.count()).toBe(0)
   })
 })

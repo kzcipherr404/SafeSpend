@@ -11,22 +11,23 @@ export interface AccountSession {
   user: { id: string; email?: string }
 }
 
-export interface SupabaseFactor {
-  id: string
-  factor_type: string
-  status: string
-  friendly_name?: string
-}
-
 export interface EncryptedEnvelope {
   id: string
   collection: string
   version: number
-  server_sequence: number
+  server_sequence: number | string
   iv: string
   ciphertext: string
   updated_at: string
   deleted_at: string | null
+}
+
+export interface EncryptedSyncChange extends Omit<EncryptedEnvelope, 'server_sequence' | 'version'> {
+  base_version: number
+}
+
+export interface EncryptedSyncResult extends EncryptedEnvelope {
+  accepted: boolean
 }
 
 export interface RemoteWrappedKey {
@@ -54,6 +55,7 @@ export function readSession(): AccountSession | null {
 export function saveSession(session: AccountSession | null): void {
   if (session) sessionStorage.setItem(sessionStorageKey, JSON.stringify(session))
   else sessionStorage.removeItem(sessionStorageKey)
+  if (typeof window !== 'undefined') window.dispatchEvent(new Event('budgetwise:account-session'))
 }
 
 async function request<T>(path: string, options: { method?: string; body?: unknown; token?: string; prefer?: string; retryAuth?: boolean } = {}): Promise<T> {
@@ -110,29 +112,6 @@ export const supabase = {
     saveSession(result)
     return result
   },
-  async listFactors(): Promise<SupabaseFactor[]> {
-    const session = readSession()
-    if (!session) throw new Error('Sign in first.')
-    const result = await request<{ all?: SupabaseFactor[]; totp?: SupabaseFactor[]; phone?: SupabaseFactor[] }>('/auth/v1/factors', { token: session.access_token })
-    return result.all ?? [...(result.totp ?? []), ...(result.phone ?? [])]
-  },
-  async enrollTotp(): Promise<{ id: string; totp: { qr_code: string; secret: string; uri: string } }> {
-    const session = readSession()
-    if (!session) throw new Error('Sign in first.')
-    return await request('/auth/v1/factors', { method: 'POST', token: session.access_token, body: { factor_type: 'totp', friendly_name: 'Budgetwise' } })
-  },
-  async challenge(factorId: string): Promise<{ id: string }> {
-    const session = readSession()
-    if (!session) throw new Error('Sign in first.')
-    return await request(`/auth/v1/factors/${encodeURIComponent(factorId)}/challenge`, { method: 'POST', token: session.access_token, body: {} })
-  },
-  async verify(factorId: string, challengeId: string, code: string): Promise<AccountSession> {
-    const session = readSession()
-    if (!session) throw new Error('Sign in first.')
-    const result = await request<AccountSession>(`/auth/v1/factors/${encodeURIComponent(factorId)}/verify`, { method: 'POST', token: session.access_token, body: { challenge_id: challengeId, code } })
-    saveSession(result)
-    return result
-  },
   async select<T>(table: string, query: string): Promise<T[]> {
     const session = readSession()
     if (!session) throw new Error('Sign in to sync your encrypted records.')
@@ -172,5 +151,16 @@ export const supabase = {
     for (let offset = 0; offset < rows.length; offset += 100) {
       await this.upsert('encrypted_records', rows.slice(offset, offset + 100).map((row) => ({ ...row, user_id: session.user.id })))
     }
+  },
+  async syncEncryptedRecords(changes: EncryptedSyncChange[]): Promise<EncryptedSyncResult[]> {
+    const results: EncryptedSyncResult[] = []
+    for (let offset = 0; offset < changes.length; offset += 100) {
+      results.push(...await request<EncryptedSyncResult[]>('/rest/v1/rpc/sync_encrypted_records', {
+        method: 'POST',
+        token: readSession()?.access_token,
+        body: { p_changes: changes.slice(offset, offset + 100) },
+      }))
+    }
+    return results
   },
 }

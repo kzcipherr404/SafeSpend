@@ -8,11 +8,12 @@ import { feesByProvider, feesByTransactionType, projectGoalDate, sixMonthKeys, s
 import { repository, type SecurityStatus } from './data/repository'
 import { minimumPassphraseLength, minimumPbkdf2Iterations } from './data/crypto'
 import { SmsImport } from './SmsImport'
-import { readSession, saveSession, supabase, supabaseConfigured, type SupabaseFactor } from './data/supabase'
+import { readSession, saveSession, supabase, supabaseConfigured } from './data/supabase'
 
 type Page = 'Home' | 'Transactions' | 'Budgets' | 'Settings'
 type Theme = 'light' | 'dark'
 const THEME_STORAGE_KEY = 'budgetwise-theme'
+const AUTO_SYNC_STORAGE_KEY = 'budgetwise-auto-sync-until'
 const pages: { name: Page; icon: string }[] = [
   { name: 'Home', icon: '⌂' }, { name: 'Transactions', icon: '↕' }, { name: 'Budgets', icon: '▤' }, { name: 'Settings', icon: '⚙' },
 ]
@@ -36,6 +37,7 @@ function App() {
   const [error, setError] = useState('')
   const [security, setSecurity] = useState<SecurityStatus | null>(null)
   const [vaultUnlocked, setVaultUnlocked] = useState(false)
+  const [syncStatus, setSyncStatus] = useState<{ state: 'offline' | 'syncing' | 'synced' | 'error'; lastSyncedAt?: string; message?: string }>({ state: 'offline' })
   const [formOpen, setFormOpen] = useState(false)
   const [editing, setEditing] = useState<TransactionRecord | null>(null)
   const updatePrompt = needRefresh ? <aside className="update-prompt" role="status"><span>A new version of Budgetwise is ready.</span><button className="primary-button" onClick={() => { void updateServiceWorker(true) }}>Update now</button><button className="update-dismiss" onClick={() => setNeedRefresh(false)}>Later</button></aside> : null
@@ -114,6 +116,51 @@ function App() {
     }
   }, [vaultUnlocked, lockNow])
 
+  useEffect(() => {
+    if (!vaultUnlocked) { setSyncStatus({ state: 'offline' }); return }
+    let active = true
+    let timer = 0
+    let running = false
+    const sync = async () => {
+      if (!active || running) return
+      if (!navigator.onLine) { setSyncStatus({ state: 'offline' }); return }
+      running = true
+      try {
+        await repository.syncEncryptedData()
+      } catch (syncError) {
+        if (active) setSyncStatus({ state: 'error', message: syncError instanceof Error ? syncError.message : 'Sync failed.' })
+      } finally { running = false }
+    }
+    const onStatus = (event: Event) => setSyncStatus((event as CustomEvent<typeof syncStatus>).detail)
+    const autoSyncAllowed = () => Number(window.localStorage.getItem(AUTO_SYNC_STORAGE_KEY) ?? 0) > Date.now()
+    const onChange = () => { if (!autoSyncAllowed()) return; window.clearTimeout(timer); timer = window.setTimeout(() => void sync(), 350) }
+    const onOnline = () => { if (!navigator.onLine) setSyncStatus({ state: 'offline' }); else if (readSession() && autoSyncAllowed()) void sync() }
+    const onAutoSync = () => onOnline()
+    window.addEventListener('budgetwise:sync-status', onStatus)
+    window.addEventListener('budgetwise:local-change', onChange)
+    window.addEventListener('online', onOnline)
+    window.addEventListener('offline', onOnline)
+    window.addEventListener('focus', onOnline)
+    window.addEventListener('budgetwise:account-session', onOnline)
+    window.addEventListener('budgetwise:auto-sync-changed', onAutoSync)
+    document.addEventListener('visibilitychange', onOnline)
+    onOnline()
+    const interval = window.setInterval(() => { if (autoSyncAllowed()) void sync() }, 60_000)
+    return () => {
+      active = false
+      window.clearInterval(interval)
+      window.clearTimeout(timer)
+      window.removeEventListener('budgetwise:sync-status', onStatus)
+      window.removeEventListener('budgetwise:local-change', onChange)
+      window.removeEventListener('online', onOnline)
+      window.removeEventListener('offline', onOnline)
+      window.removeEventListener('focus', onOnline)
+      window.removeEventListener('budgetwise:account-session', onOnline)
+      window.removeEventListener('budgetwise:auto-sync-changed', onAutoSync)
+      document.removeEventListener('visibilitychange', onOnline)
+    }
+  }, [vaultUnlocked])
+
   const setupVault = async (passphrase: string) => {
     await repository.setupVault(passphrase)
     await refresh()
@@ -178,7 +225,7 @@ function App() {
       </aside>
 
       <main className="main-area">
-        <header className="topbar"><div className="mobile-brand"><span className="brand-mark">b.</span><span>budget<span className="brand-light">wise</span></span></div><div className="topbar-spacer" /><span className="offline-pill"><span className="privacy-dot" /> Offline ready</span><button className="profile-button" aria-label="Open settings" onClick={() => setActivePage('Settings')}>K</button></header>
+        <header className="topbar"><div className="mobile-brand"><span className="brand-mark">b.</span><span>budget<span className="brand-light">wise</span></span></div><div className="topbar-spacer" /><span className={`offline-pill sync-${syncStatus.state}`} title={syncStatus.message ?? undefined}><span className="privacy-dot" />{syncStatus.state === 'offline' ? 'Offline' : syncStatus.state === 'syncing' ? 'Syncing…' : syncStatus.state === 'error' ? 'Sync error' : `Synced ${syncStatus.lastSyncedAt ? new Date(syncStatus.lastSyncedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : ''}`}</span><button className="profile-button" aria-label="Open settings" onClick={() => setActivePage('Settings')}>K</button></header>
         <div className="content-wrap">
           <div className="page-heading"><div><div className="eyebrow">YOUR FINANCES, IN FOCUS</div><h1>{activePage}</h1></div>{activePage !== 'Settings' && <button className="primary-button" onClick={openNewTransaction}><span aria-hidden="true">＋</span> Add transaction</button>}</div>
           {error && <div role="alert" className="notice error-notice">{error}</div>}
@@ -315,30 +362,33 @@ function SupabaseAccountSettings() {
   const [session, setSession] = useState(() => readSession())
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
-  const [code, setCode] = useState('')
   const [syncPassphrase, setSyncPassphrase] = useState('')
-  const [factor, setFactor] = useState<SupabaseFactor | null>(null)
-  const [challengeId, setChallengeId] = useState('')
-  const [enrollmentSecret, setEnrollmentSecret] = useState('')
+  const [needsLink, setNeedsLink] = useState(false)
+  const [changeKeyOpen, setChangeKeyOpen] = useState(false)
+  const [autoSyncUntil, setAutoSyncUntil] = useState(() => Number(window.localStorage.getItem(AUTO_SYNC_STORAGE_KEY) ?? 0))
+  const [autoSyncDuration, setAutoSyncDuration] = useState('24h')
   const [message, setMessage] = useState('')
   const [busy, setBusy] = useState(false)
+  const [conflicts, setConflicts] = useState<Array<{ id: string; collection: string; createdAt: string; reason: string }>>([])
+  useEffect(() => {
+    if (!session) return
+    const refreshConflicts = () => { void repository.listSyncConflicts().then(setConflicts).catch(() => setConflicts([])) }
+    refreshConflicts()
+    window.addEventListener('budgetwise:sync-status', refreshConflicts)
+    return () => window.removeEventListener('budgetwise:sync-status', refreshConflicts)
+  }, [session, message])
+  useEffect(() => {
+    if (!session) { setNeedsLink(false); return }
+    void repository.requiresSyncPassphrase().then(setNeedsLink).catch(() => setNeedsLink(true))
+  }, [session])
   if (!supabaseConfigured) return <section className="panel supabase-settings"><div className="eyebrow">OPTIONAL CLOUD ACCOUNT</div><h2>Supabase sync</h2><p>Local vault use does not need an account. To enable an account, put your project URL and publishable key in <code>.env.local</code>, then restart the app.</p></section>
-  const startChallenge = async (active: SupabaseFactor) => {
-    const challenge = await supabase.challenge(active.id)
-    setFactor(active)
-    setChallengeId(challenge.id)
-    setMessage('Enter the six-digit code from your authenticator app.')
-  }
   const signIn = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     setBusy(true); setMessage('')
     try {
       const result = await supabase.signIn(email, password)
       setSession(result); setPassword('')
-      const factors = await supabase.listFactors()
-      const verified = factors.find((item) => item.factor_type === 'totp' && item.status === 'verified')
-      if (verified) await startChallenge(verified)
-      else setMessage('Signed in. TOTP is optional and can be enabled below.')
+      setMessage('Signed in.')
     } catch (error) { setMessage(error instanceof Error ? error.message : 'Could not sign in.') }
     finally { setBusy(false) }
   }
@@ -352,39 +402,22 @@ function SupabaseAccountSettings() {
     } catch (error) { setMessage(error instanceof Error ? error.message : 'Could not create an account.') }
     finally { setBusy(false) }
   }
-  const beginEnrollment = async () => {
-    setBusy(true)
-    try {
-      const result = await supabase.enrollTotp()
-      setFactor({ id: result.id, factor_type: 'totp', status: 'unverified' })
-      setEnrollmentSecret(result.totp.secret)
-      const challenge = await supabase.challenge(result.id)
-      setChallengeId(challenge.id)
-      setMessage('Add this TOTP secret to your authenticator app, then verify a code. Keep the secret private.')
-    } catch (error) { setMessage(error instanceof Error ? error.message : 'Could not start TOTP setup.') }
-    finally { setBusy(false) }
-  }
-  const verifyCode = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault()
-    if (!factor || !challengeId) return
-    setBusy(true)
-    try { const result = await supabase.verify(factor.id, challengeId, code); setSession(result); setCode(''); setFactor(null); setChallengeId(''); setEnrollmentSecret(''); setMessage('TOTP verified. Supabase now requires the second factor for cloud data access.') }
-    catch (error) { setMessage(error instanceof Error ? error.message : 'That code could not be verified.') }
-    finally { setBusy(false) }
-  }
-  const signOut = async () => { try { await supabase.signOut() } finally { saveSession(null); setSession(null); setFactor(null); setMessage('Signed out. Local vault data is unchanged.') } }
+  const signOut = async () => { try { await supabase.signOut() } finally { saveSession(null); setSession(null); setMessage('Signed out. Local vault data is unchanged.') } }
   const sync = async () => {
-    if (!syncPassphrase || syncPassphrase.length < minimumPassphraseLength) { setMessage(`Use a separate sync passphrase with at least ${minimumPassphraseLength} characters. It is not your Supabase account password.`); return }
+    const linkNeeded = await repository.requiresSyncPassphrase().catch(() => true)
+    if (linkNeeded && syncPassphrase.length < minimumPassphraseLength) { setNeedsLink(true); setMessage(`Link this device once with the sync passphrase. Use at least ${minimumPassphraseLength} characters; it is separate from your Supabase account password.`); return }
     setBusy(true); setMessage('')
     try {
       const hasRemoteKey = await repository.hasRemoteSyncKey()
-      if (hasRemoteKey) {
+      if (linkNeeded && hasRemoteKey) {
         const backup = await repository.exportBackup()
         const blobUrl = URL.createObjectURL(new Blob([JSON.stringify(backup)], { type: 'application/json' }))
         const link = document.createElement('a'); link.href = blobUrl; link.download = `budgetwise-before-cloud-sync-${new Date().toISOString().slice(0, 10)}.json`; document.body.append(link); link.click(); link.remove(); window.setTimeout(() => URL.revokeObjectURL(blobUrl), 1_000)
       }
-      const result = await repository.syncEncryptedData(syncPassphrase)
-      setMessage(result === 'created' ? 'Cloud sync is set up. Encrypted records were uploaded. Your vault unlock passphrase is now the sync passphrase; it remains separate from the Supabase account password.' : 'Encrypted cloud records synced. Your local encrypted backup was downloaded first. Your vault unlock passphrase is now the sync passphrase; it remains separate from the Supabase account password.')
+      const result = await repository.syncEncryptedData(linkNeeded ? syncPassphrase : undefined)
+      setConflicts(await repository.listSyncConflicts())
+      setNeedsLink(false)
+      setMessage(result === 'created' ? 'Sync is set up. This device is linked; future syncs do not need the sync passphrase.' : 'Encrypted records synced. This device is linked; future syncs do not need the sync passphrase.')
       setSyncPassphrase('')
     } catch (error) { setMessage(error instanceof Error ? error.message : 'Could not sync encrypted records.') }
     finally { setBusy(false) }
@@ -392,11 +425,33 @@ function SupabaseAccountSettings() {
   const updateSyncPassphrase = async () => {
     if (!syncPassphrase || syncPassphrase.length < minimumPassphraseLength) { setMessage(`Use at least ${minimumPassphraseLength} characters for the sync passphrase.`); return }
     setBusy(true)
-    try { await repository.changeSyncPassphrase(syncPassphrase); setSyncPassphrase(''); setMessage('Sync passphrase changed. This device and other devices will need the new passphrase to unlock and sync.') }
+    try { await repository.changeSyncPassphrase(syncPassphrase); setSyncPassphrase(''); setNeedsLink(false); setChangeKeyOpen(false); setMessage('Sync key changed. Other devices will need the new sync passphrase once to link again.') }
     catch (error) { setMessage(error instanceof Error ? error.message : 'Could not change the sync passphrase.') }
     finally { setBusy(false) }
   }
-  return <section className="panel supabase-settings"><div className="eyebrow">OPTIONAL CLOUD ACCOUNT</div><h2>Supabase account</h2><p>Cloud access is optional. Your financial records stay encrypted before they leave this device.</p>{session ? <><div className="cloud-account-row"><strong>{session.user.email ?? 'Signed in'}</strong><button className="secondary-button" onClick={() => void signOut()}>Sign out</button></div>{!factor && <button className="secondary-button totp-button" disabled={busy} onClick={() => void beginEnrollment()}>Set up TOTP 2FA</button>}{enrollmentSecret && <p className="totp-secret"><strong>Authenticator secret:</strong> {enrollmentSecret}</p>}{factor && <form className="totp-verify" onSubmit={(event) => void verifyCode(event)}><label className="form-field"><span>Authenticator code</span><input inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}" maxLength={6} required value={code} onChange={(event) => setCode(event.target.value)} /></label><button className="secondary-button" disabled={busy}>Verify TOTP</button></form>}<label className="form-field sync-passphrase-field"><span>Separate sync passphrase</span><input type="password" autoComplete="new-password" minLength={minimumPassphraseLength} value={syncPassphrase} onChange={(event) => setSyncPassphrase(event.target.value)} /></label><div className="sync-actions"><button className="primary-button" disabled={busy || !!factor} onClick={() => void sync()}>{busy ? 'Working…' : 'Sync encrypted data'}</button><button className="secondary-button" disabled={busy || !!factor} onClick={() => void updateSyncPassphrase()}>Change sync passphrase</button></div></> : <form className="supabase-auth-form" onSubmit={(event) => void signIn(event)}><label className="form-field"><span>Email</span><input type="email" autoComplete="email" required value={email} onChange={(event) => setEmail(event.target.value)} /></label><label className="form-field"><span>Account password</span><input type="password" autoComplete="current-password" required value={password} onChange={(event) => setPassword(event.target.value)} /></label><div className="supabase-auth-actions"><button className="primary-button" disabled={busy}>{busy ? 'Signing in…' : 'Sign in'}</button><button className="secondary-button" type="button" disabled={busy} onClick={() => void signUp()}>Create account</button></div></form>}{message && <p className="security-message" role="status">{message}</p>}</section>
+  const enableAutoSync = () => {
+    const durations: Record<string, number> = { '24h': 24 * 60 * 60_000, '3d': 3 * 24 * 60 * 60_000, '1w': 7 * 24 * 60 * 60_000, '1m': 30 * 24 * 60 * 60_000 }
+    const until = Date.now() + durations[autoSyncDuration]
+    window.localStorage.setItem(AUTO_SYNC_STORAGE_KEY, String(until))
+    setAutoSyncUntil(until)
+    window.dispatchEvent(new Event('budgetwise:auto-sync-changed'))
+  }
+  const disableAutoSync = () => {
+    window.localStorage.removeItem(AUTO_SYNC_STORAGE_KEY)
+    setAutoSyncUntil(0)
+    window.dispatchEvent(new Event('budgetwise:auto-sync-changed'))
+  }
+  return <section className="panel supabase-settings">
+    <div className="eyebrow">OPTIONAL CLOUD ACCOUNT</div><h2>Supabase account</h2><p>Cloud access is optional. Your financial records stay encrypted before they leave this device.</p>
+    {session ? <>
+      <div className="cloud-account-row"><strong>{session.user.email ?? 'Signed in'}</strong><button className="secondary-button" onClick={() => void signOut()}>Sign out</button></div>
+      {needsLink || changeKeyOpen ? <label className="form-field sync-passphrase-field"><span>{needsLink ? 'One-time sync passphrase to link this device' : 'New sync passphrase'}</span><input type="password" autoComplete="new-password" minLength={minimumPassphraseLength} value={syncPassphrase} onChange={(event) => setSyncPassphrase(event.target.value)} /></label> : null}
+      <div className="sync-actions"><button className="primary-button" disabled={busy} onClick={() => void (changeKeyOpen ? updateSyncPassphrase() : sync())}>{busy ? 'Working…' : changeKeyOpen ? 'Save new sync passphrase' : 'Sync encrypted data'}</button>{!needsLink && <button className="secondary-button" disabled={busy} onClick={() => { setChangeKeyOpen((open) => !open); setSyncPassphrase('') }}>{changeKeyOpen ? 'Cancel' : 'Change sync passphrase'}</button>}</div>
+      <div className="auto-sync-settings"><div><strong>Automatic sync</strong><span>{autoSyncUntil > Date.now() ? `On until ${new Date(autoSyncUntil).toLocaleString()}` : 'Off. Sync manually whenever you like.'}</span></div><div className="auto-sync-controls"><label className="form-field"><span>Keep automatic sync on for</span><select value={autoSyncDuration} onChange={(event) => setAutoSyncDuration(event.target.value)}><option value="24h">24 hours</option><option value="3d">3 days</option><option value="1w">1 week</option><option value="1m">1 month</option></select></label>{autoSyncUntil > Date.now() ? <button className="secondary-button" onClick={disableAutoSync}>Turn off</button> : <button className="secondary-button" onClick={enableAutoSync}>Enable</button>}</div></div>
+      {conflicts.length > 0 && <div className="sync-conflicts"><h3>Conflict copies</h3><p>These encrypted copies lost a sync conflict. Restore one to make it the current version.</p>{conflicts.map((conflict) => <div className="conflict-row" key={conflict.id}><span>{conflict.collection} · {new Date(conflict.createdAt).toLocaleString()}</span><button className="secondary-button" disabled={busy} onClick={async () => { setBusy(true); try { await repository.restoreSyncConflict(conflict.id); await repository.syncEncryptedData(); setConflicts(await repository.listSyncConflicts()) } catch (error) { setMessage(error instanceof Error ? error.message : 'Could not restore this copy.') } finally { setBusy(false) } }}>Restore copy</button></div>)}</div>}
+    </> : <form className="supabase-auth-form" onSubmit={(event) => void signIn(event)}><label className="form-field"><span>Email</span><input type="email" autoComplete="email" required value={email} onChange={(event) => setEmail(event.target.value)} /></label><label className="form-field"><span>Account password</span><input type="password" autoComplete="current-password" required value={password} onChange={(event) => setPassword(event.target.value)} /></label><div className="supabase-auth-actions"><button className="primary-button" disabled={busy}>{busy ? 'Signing in…' : 'Sign in'}</button><button className="secondary-button" type="button" disabled={busy} onClick={() => void signUp()}>Create account</button></div></form>}
+    {message && <p className="security-message" role="status">{message}</p>}
+  </section>
 }
 
 function SecuritySettings({ onChangePassphrase, onLock, onWipe, onRestoreBackup }: { onChangePassphrase: (passphrase: string) => Promise<void>; onLock: () => void; onWipe: () => Promise<void>; onRestoreBackup: (backup: unknown, passphrase: string) => Promise<void> }) {

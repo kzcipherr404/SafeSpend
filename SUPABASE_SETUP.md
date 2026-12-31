@@ -16,19 +16,19 @@ Budgetwise remains usable without Supabase. Cloud sync is enabled only when both
 
 5. Restart `npm run dev` after saving `.env.local`. Do not add a service role key to this file.
 
-## 2. Configure email and optional TOTP
+## 2. Configure email/password sign-in
 
 1. In the Dashboard, open **Authentication → Sign In / Providers → Email** and enable email/password accounts.
 2. Keep email confirmation enabled if you want account creation to require inbox access. If enabled, use the confirmation link before signing in.
 3. Open **Authentication → URL Configuration**. Set the local Site URL to `http://localhost:5173` and add `http://localhost:5173/**` to Redirect URLs. When you deploy, add the exact HTTPS app URL as another redirect URL.
-4. Open **Authentication → Multi-Factor Authentication** and enable **Authenticator app (TOTP)** verification. Leave enrollment optional; database policies require AAL2 only after a user has a verified TOTP factor.
-
 ## 3. Create the encrypted sync tables and policies
 
 1. Open **SQL Editor → New query**.
 2. Open `supabase/migrations/202612310001_budgetwise_sync.sql` in this project, copy its full contents into the query, and click **Run**.
-3. Confirm the `encrypted_records` and `wrapped_data_keys` tables appear under **Table Editor**. RLS is enabled and forced for both; `anon` has no table grants. Authenticated users can access rows only when `user_id = auth.uid()`.
-4. Restrictive MFA policies allow AAL1 users only when they have no verified factor. Users with verified TOTP need AAL2 for every record and wrapped-key read/write.
+3. In a new query, open `supabase/migrations/202612310002_remove_totp_enforcement.sql` and run it if you have not already done so. This removes the earlier optional TOTP enforcement policies.
+4. In another new query, open `supabase/migrations/202612310003_versioned_sync.sql`, copy its full contents, and click **Run**. It adds per-record revisions and the version-checking RPC used by the offline outbox.
+5. Confirm the `encrypted_records` and `wrapped_data_keys` tables appear under **Table Editor**. RLS is enabled and forced for both; `anon` has no table grants. Authenticated users can access rows only when `user_id = auth.uid()`.
+6. RLS policies restrict both tables to the signed-in user's `user_id`.
 
 The records table stores each UUID, collection label, format version, server-generated sequence, AES-GCM IV, ciphertext, and sync timestamps. The wrapped-key table stores the PBKDF2 salt and iteration count plus AES-GCM IV and wrapped key. No financial plaintext or balance totals are sent to Supabase.
 
@@ -54,9 +54,10 @@ For a live project check, create two test users through Budgetwise with separate
 
 ## 6. Use sync on devices
 
-1. In Budgetwise Settings, create/sign in to the Supabase account. If TOTP is enabled, enter the authenticator code before cloud operations.
-2. On the first device, enter a new **sync passphrase** and choose **Sync encrypted data**. This passphrase wraps the random data key and is separate from the Supabase account password. It never goes to Supabase.
-3. On another device, create/unlock the local vault, sign in to the same Supabase account, enter the same sync passphrase, then choose **Sync encrypted data**. Budgetwise downloads a local encrypted backup before merging and re-encrypting local records under the shared data key.
-4. To change the sync passphrase, use **Change sync passphrase** on a device with the vault unlocked. Other devices need the new passphrase next time they sync. Financial records do not need to be decrypted by Supabase. Supabase's TOTP flow elevates verified sessions to AAL2, which the restrictive RLS policy checks on each cloud request. [MFA guide](https://supabase.com/docs/guides/auth/auth-mfa)
+1. In Budgetwise Settings, create/sign in to the Supabase account.
+2. On the first device, enter a new **sync passphrase once** and choose **Sync encrypted data**. It wraps the random data key and is separate from the Supabase account password. It never goes to Supabase.
+3. On another device, create/unlock the local vault, sign in to the same Supabase account, enter that sync passphrase once to link the device, then choose **Sync encrypted data**. Budgetwise downloads a local encrypted backup before merging and re-encrypting local records under the shared data key.
+4. Once linked, the sync button works without entering the sync passphrase again. You can enable automatic syncing for 24 hours, 3 days, 1 week, or 1 month. It syncs while Budgetwise is open, online, and unlocked. The Settings panel shows conflict copies that can be restored. A conflict keeps the latest edit; a deletion beats an edit from an older server revision.
+5. To change the sync passphrase, use **Change sync passphrase** on a device with the vault unlocked. Other devices need the new passphrase once to link again. Financial records do not need to be decrypted by Supabase.
 
 Without `.env.local`, Supabase account controls are disabled and Budgetwise uses only IndexedDB and encrypted local backups.
