@@ -6,6 +6,10 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
+    "tauri:dev": "node scripts/tauri.mjs dev",
+    "tauri:build": "node scripts/tauri.mjs build",
+    "desktop:vite-dev": "node scripts/desktop-vite.mjs dev",
+    "desktop:vite-build": "node scripts/desktop-vite.mjs build",
     "preview": "vite preview",
     "test": "vitest run",
     "test:watch": "vitest"

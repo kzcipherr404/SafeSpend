@@ -44,6 +44,14 @@ When signed in and linked, encrypted record edits are placed in a local IndexedD
 
 See [SUPABASE_SETUP.md](SUPABASE_SETUP.md) for exact Dashboard, CSP, and second-user RLS test steps. Put credentials in `.env.local` and use only the public publishable/anon key.
 
+## Windows desktop app
+
+The desktop version uses Tauri 2 and the same React frontend and IndexedDB repository. It remains usable offline and uses the configured Supabase project for encrypted sync when online. The desktop build disables the PWA service worker and applies a strict WebView CSP that only allows the configured Supabase project origin.
+
+On Windows, install the current Rust toolchain and Microsoft C++ Build Tools, then run `npm ci` and `npm run tauri:dev`. To build local installers, run `npm run tauri:build`; the command downloads the Tauri CLI through npm if it is not cached. It creates NSIS and MSI installers under `src-tauri/target/release/bundle/`. WebView2 is required to run the installed app and is available on supported modern Windows versions.
+
+Pushing a tag such as `v0.1.0` builds both installers and publishes them to GitHub Releases with `SHA256SUMS.txt`. Add the Supabase project URL as repository variable `VITE_SUPABASE_URL` and the public key as repository secret `VITE_SUPABASE_PUBLISHABLE_KEY` if release installers should include cloud sync. The service role key must never be used.
+
 ## Security checks
 
 ```sh

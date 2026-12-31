@@ -1,0 +1,62 @@
+name: Windows desktop release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    env:
+      VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL }}
+      VITE_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.VITE_SUPABASE_PUBLISHABLE_KEY }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Set app version from tag
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: node scripts/set-release-version.mjs "$env:RELEASE_TAG"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build Windows installers
+        run: npm run tauri:build -- --bundles nsis,msi
+
+      - name: Create SHA-256 checksums
+        shell: pwsh
+        run: |
+          $bundle = Join-Path $PWD 'src-tauri/target/release/bundle'
+          $installers = Get-ChildItem -Path $bundle -Recurse -File | Where-Object { $_.Extension -in '.exe', '.msi' }
+          if (-not $installers) { throw 'No Windows installers were created.' }
+          $lines = foreach ($file in $installers) {
+            $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash *$($file.Name)"
+          }
+          $checksum = Join-Path $bundle 'SHA256SUMS.txt'
+          Set-Content -LiteralPath $checksum -Value $lines -Encoding ascii
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $bundle = Join-Path $PWD 'src-tauri/target/release/bundle'
+          $installers = Get-ChildItem -Path $bundle -Recurse -File | Where-Object { $_.Extension -in '.exe', '.msi' }
+          $files = @($installers.FullName) + (Join-Path $bundle 'SHA256SUMS.txt')
+          gh release create $env:GITHUB_REF_NAME @files --title $env:GITHUB_REF_NAME --generate-notes

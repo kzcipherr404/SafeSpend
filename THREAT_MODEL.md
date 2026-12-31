@@ -2,7 +2,7 @@
 
 ## Scope and assumptions
 
-Budgetwise is a static, client-side PWA for one user on a device. Financial records are encrypted before they are written to IndexedDB. Static app files are hosted as public assets. The design assumes the browser, operating system, device, and the user’s passphrase are not already compromised.
+Budgetwise is a static, client-side PWA and a Windows desktop app built with Tauri 2. Financial records are encrypted before they are written to IndexedDB. Static app files are hosted as public assets or bundled into the desktop installer. The design assumes the browser/WebView, operating system, device, and the user’s passphrase are not already compromised.
 
 ## Assets
 
@@ -24,6 +24,7 @@ Budgetwise is a static, client-side PWA for one user on a device. Financial reco
 | Tampering with clear sync metadata | UUID, `updatedAt`, and `deletedAt` are also inside the ciphertext and authenticated as AES-GCM additional data. | The values and their changes remain visible to local storage inspection and Supabase. |
 | Theft or interception of a backup file | Backups contain encrypted record payloads and wrapped key metadata, not the passphrase. Restore checks the backup passphrase and authentication tags before replacing local data. | Anyone with the backup and its passphrase can decrypt it. Store the passphrase separately and protect both. |
 | Remote code or network exfiltration | Supabase is optional and is the only external origin allowed by CSP. Cloud rows contain AES-GCM ciphertext, IVs, UUIDs, collection/version/sequence and timestamps; the wrapped key uses a separate local sync passphrase. | Hosting or build pipeline compromise can replace trusted static files. Sync metadata and ciphertext size remain visible to Supabase. |
+| Compromise of desktop web content | Tauri desktop builds disable the service worker. The WebView CSP allows local app assets, Tauri IPC, and only the exact Supabase project origin supplied at build time. | The Windows installer is not code-signed by this workflow. A compromised release account can publish a malicious installer. |
 | A new service worker replacing cached app files | The app prompts before activating a detected update; the update and service worker are same-origin. | Accepting a malicious update from a compromised hosting account can compromise future sessions. |
 | Denial of service via pasted text or backup file | SMS text is limited to 1 MB; backup files are limited to 16 MB in the UI, restore records are capped at 20,000 per collection, and encrypted records are authenticated in batches of 50. | Browser storage exhaustion and resource limits are outside the app’s control. |
 
@@ -36,6 +37,8 @@ default-src 'self'; base-uri 'self'; object-src 'none'; script-src 'self'; scrip
 ```
 
 The policy intentionally has no `unsafe-inline`, `unsafe-eval`, or wildcard source. `frame-ancestors` is delivered as an HTTP header because browsers ignore it in a CSP meta element. Vite development mode does not apply the production policy so its local HMR can work; production builds include the configured project origin and `public/_headers` must match it.
+
+The Tauri desktop runtime uses a separate strict policy with `worker-src 'none'` and `manifest-src 'none'`; its only non-local connection origin is the exact configured Supabase project. The desktop build substitutes a no-op PWA update hook and does not generate a service worker or manifest link.
 
 ## Dependency review
 
