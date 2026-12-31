@@ -13,6 +13,7 @@
     "windows": [
       {
         "title": "Budgetwise",
+        "url": "app/index.html",
         "width": 1180,
         "height": 820,
         "minWidth": 720,

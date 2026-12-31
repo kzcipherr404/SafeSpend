@@ -32,7 +32,7 @@ Open the localhost preview URL printed by Vite. Install from the browser menu. T
 
 ## Cloudflare Pages
 
-Create a Pages project connected to this repository with build command `npm ci && npm run build` and output directory `dist`. The `public/_headers` file is copied into `dist` and supplies the response security headers. No Pages Functions, Worker, or other backend is required.
+Create a Pages project connected to this repository with build command `npm ci && npm run build` and output directory `dist`. The public landing page is at `/`; the web app is at `/app/`. The PWA manifest and service worker are scoped to `/app/`. The `public/_headers` file is copied into `dist` and supplies the response security headers. No Pages Functions, Worker, or other backend is required.
 
 ## Local data and backup
 
