@@ -36,7 +36,7 @@ const { database } = vi.hoisted(() => {
       async delete(id: string | number) { rows.delete(id) },
     }
   }
-  const db = { accounts: table(), transactions: table(), budgets: table(), recurringBills: table(), savingsGoals: table(), planning: table(), vault: table(), async open() {}, async transaction(_mode: string, _tables: unknown[], callback: () => Promise<void>) { await callback() } }
+  const db = { accounts: table(), transactions: table(), budgets: table(), recurringBills: table(), savingsGoals: table(), planning: table(), vault: table(), async open() {}, async transaction(...args: unknown[]) { await (args.at(-1) as () => Promise<void>)() } }
   return { database: db }
 })
 
@@ -172,5 +172,39 @@ describe('encrypted backup and restore', () => {
     expect(after.deletedAt).not.toBeNull()
     expect(after.updatedAt).not.toBe(before.updatedAt)
     expect((await repository.exportBackup()).records.transactions).toHaveLength(1)
+  })
+
+  it('merges and re-encrypts local records under the shared sync key without losing either device', async () => {
+    await repository.setupVault('first local passphrase')
+    await repository.updateAccountOpeningBalance(4, 'Cash', 50_000)
+    await repository.addTransaction(purchase('Cloud payee'))
+    const syncKey = await repository.saveSyncPassphrase('separate sync passphrase')
+    const remote = (await repository.encryptedSyncSnapshot()).map((row, index) => ({ ...row, server_sequence: index + 1 }))
+
+    await repository.wipeAllData()
+    await repository.setupVault('second local passphrase')
+    await repository.addTransaction(purchase('Laptop payee'))
+    await repository.mergeRemoteSync('separate sync passphrase', syncKey, remote)
+
+    expect((await repository.listTransactions()).map((item) => item.payee).sort()).toEqual(['Cloud payee', 'Laptop payee'])
+    expect((await repository.listAccounts()).find((account) => account.name === 'Cash')?.openingBalanceNgwee).toBe(50_000)
+    const merged = await repository.encryptedSyncSnapshot()
+    expect(JSON.stringify(merged)).not.toContain('Cloud payee')
+    expect(JSON.stringify(merged)).not.toContain('Laptop payee')
+    repository.lock()
+    await repository.unlock('separate sync passphrase')
+    expect((await repository.listTransactions()).map((item) => item.payee).sort()).toEqual(['Cloud payee', 'Laptop payee'])
+  })
+
+  it('rejects a wrong cloud passphrase or tampered envelope without locking out local data', async () => {
+    await repository.setupVault('local passphrase')
+    await repository.addTransaction(purchase('Keep this local payee'))
+    const remoteWrapped = await repository.saveSyncPassphrase('cloud sync passphrase')
+    const rows = (await repository.encryptedSyncSnapshot()).map((row, index) => ({ ...row, server_sequence: index + 1 }))
+    await expect(repository.mergeRemoteSync('wrong sync passphrase', remoteWrapped, rows)).rejects.toThrow()
+    const changed = structuredClone(rows)
+    changed[0].ciphertext = `${changed[0].ciphertext.slice(0, -4)}AAAA`
+    await expect(repository.mergeRemoteSync('cloud sync passphrase', remoteWrapped, changed)).rejects.toThrow()
+    expect((await repository.listTransactions()).map((item) => item.payee)).toEqual(['Keep this local payee'])
   })
 })

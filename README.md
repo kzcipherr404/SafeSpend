@@ -1,6 +1,6 @@
 # Budgetwise
 
-Budgetwise is a private, offline-first budget app for Zambia (ZMW). It stores financial data in the browser’s IndexedDB and encrypts each record locally. It has no backend, analytics, or third-party runtime requests.
+Budgetwise is a private, offline-first budget app for Zambia (ZMW). It stores financial data in the browser’s IndexedDB and encrypts each record locally. Supabase is optional: when configured, it receives authentication requests and encrypted record envelopes only. The app works fully without an account or network connection.
 
 ## Screenshots
 
@@ -38,7 +38,9 @@ Create a Pages project connected to this repository with build command `npm ci &
 
 The random AES-GCM data key is wrapped with a PBKDF2-SHA-256 key using a random salt and 600,000 iterations. The passphrase and unwrapped data key are kept out of IndexedDB. Each stored business record has a stable UUID plus `updatedAt` and `deletedAt` sync metadata. The metadata is authenticated as AES-GCM additional data; financial payloads stay encrypted. Deletes retain tombstones. Local numeric IDs remain for same-device account links. Balances are derived from opening balances and transactions, not stored as synced totals.
 
-Backup export writes format v2 with the sync fields. Import also accepts v1 backups and upgrades their records after verifying the backup passphrase. A backup contains encrypted record payloads and wrapped key metadata; restoring requires the backup’s passphrase. A forgotten passphrase cannot be recovered. Each browser/device keeps a separate local vault unless the user exports and imports a backup. Automatic Supabase sync is not configured in this local-data phase.
+Backup export writes format v2 with the sync fields. Import also accepts v1 backups and upgrades their records after verifying the backup passphrase. A backup contains encrypted record payloads and wrapped key metadata; restoring requires the backup’s passphrase. A forgotten passphrase cannot be recovered. Optional Supabase sync uses a separate passphrase to wrap the shared random data key. The account password and sync passphrase are never sent to the same service: only the account password is sent to Supabase Auth, while the sync passphrase is used locally by Web Crypto. Before merging an existing cloud account, the app downloads an encrypted local backup.
+
+See [SUPABASE_SETUP.md](SUPABASE_SETUP.md) for exact Dashboard, CSP, TOTP, and second-user RLS test steps. Put credentials in `.env.local` and use only the public publishable/anon key.
 
 ## Security checks
 

@@ -8,6 +8,7 @@ import { feesByProvider, feesByTransactionType, projectGoalDate, sixMonthKeys, s
 import { repository, type SecurityStatus } from './data/repository'
 import { minimumPassphraseLength, minimumPbkdf2Iterations } from './data/crypto'
 import { SmsImport } from './SmsImport'
+import { readSession, saveSession, supabase, supabaseConfigured, type SupabaseFactor } from './data/supabase'
 
 type Page = 'Home' | 'Transactions' | 'Budgets' | 'Settings'
 type Theme = 'light' | 'dark'
@@ -307,7 +308,95 @@ function TransactionRow({ item, accounts, compact = false, onEdit, onDelete }: {
 }
 
 function SettingsPage({ accounts, transactions, theme, onThemeChange, onUpdate, onChangePassphrase, onLock, onWipe, onRestoreBackup }: { accounts: AccountRecord[]; transactions: TransactionRecord[]; theme: Theme; onThemeChange: (theme: Theme) => void; onUpdate: (id: number, name: AccountName, amount: number) => Promise<void>; onChangePassphrase: (passphrase: string) => Promise<void>; onLock: () => void; onWipe: () => Promise<void>; onRestoreBackup: (backup: unknown, passphrase: string) => Promise<void> }) {
-  return <section className="settings-page"><section className="panel appearance-settings"><div><div className="eyebrow">MAKE IT YOURS</div><h2>Appearance</h2><p>Choose the colors you prefer. This setting stays on this device.</p></div><div className="theme-options" role="group" aria-label="Color theme"><button type="button" className={`theme-option ${theme === 'light' ? 'selected' : ''}`} aria-pressed={theme === 'light'} onClick={() => onThemeChange('light')}><span aria-hidden="true">☀</span>Light</button><button type="button" className={`theme-option ${theme === 'dark' ? 'selected' : ''}`} aria-pressed={theme === 'dark'} onClick={() => onThemeChange('dark')}><span aria-hidden="true">☾</span>Dark</button></div></section><div className="settings-intro"><div className="eyebrow">WHERE YOUR MONEY LIVES</div><h2>Accounts</h2><p>Set each opening balance. New activity updates the current balance automatically.</p></div><div className="account-settings-list">{accounts.map((account) => <AccountSettings key={account.id} account={account} transactions={transactions} onUpdate={onUpdate} />)}</div><SecuritySettings onChangePassphrase={onChangePassphrase} onLock={onLock} onWipe={onWipe} onRestoreBackup={onRestoreBackup} /><div className="privacy-note"><span className="privacy-dot" /> All account and transaction data stays encrypted in this browser on this device.</div></section>
+  return <section className="settings-page"><section className="panel appearance-settings"><div><div className="eyebrow">MAKE IT YOURS</div><h2>Appearance</h2><p>Choose the colors you prefer. This setting stays on this device.</p></div><div className="theme-options" role="group" aria-label="Color theme"><button type="button" className={`theme-option ${theme === 'light' ? 'selected' : ''}`} aria-pressed={theme === 'light'} onClick={() => onThemeChange('light')}><span aria-hidden="true">☀</span>Light</button><button type="button" className={`theme-option ${theme === 'dark' ? 'selected' : ''}`} aria-pressed={theme === 'dark'} onClick={() => onThemeChange('dark')}><span aria-hidden="true">☾</span>Dark</button></div></section><SupabaseAccountSettings /><div className="settings-intro"><div className="eyebrow">WHERE YOUR MONEY LIVES</div><h2>Accounts</h2><p>Set each opening balance. New activity updates the current balance automatically.</p></div><div className="account-settings-list">{accounts.map((account) => <AccountSettings key={account.id} account={account} transactions={transactions} onUpdate={onUpdate} />)}</div><SecuritySettings onChangePassphrase={onChangePassphrase} onLock={onLock} onWipe={onWipe} onRestoreBackup={onRestoreBackup} /><div className="privacy-note"><span className="privacy-dot" /> All account and transaction data stays encrypted in this browser on this device.</div></section>
+}
+
+function SupabaseAccountSettings() {
+  const [session, setSession] = useState(() => readSession())
+  const [email, setEmail] = useState('')
+  const [password, setPassword] = useState('')
+  const [code, setCode] = useState('')
+  const [syncPassphrase, setSyncPassphrase] = useState('')
+  const [factor, setFactor] = useState<SupabaseFactor | null>(null)
+  const [challengeId, setChallengeId] = useState('')
+  const [enrollmentSecret, setEnrollmentSecret] = useState('')
+  const [message, setMessage] = useState('')
+  const [busy, setBusy] = useState(false)
+  if (!supabaseConfigured) return <section className="panel supabase-settings"><div className="eyebrow">OPTIONAL CLOUD ACCOUNT</div><h2>Supabase sync</h2><p>Local vault use does not need an account. To enable an account, put your project URL and publishable key in <code>.env.local</code>, then restart the app.</p></section>
+  const startChallenge = async (active: SupabaseFactor) => {
+    const challenge = await supabase.challenge(active.id)
+    setFactor(active)
+    setChallengeId(challenge.id)
+    setMessage('Enter the six-digit code from your authenticator app.')
+  }
+  const signIn = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    setBusy(true); setMessage('')
+    try {
+      const result = await supabase.signIn(email, password)
+      setSession(result); setPassword('')
+      const factors = await supabase.listFactors()
+      const verified = factors.find((item) => item.factor_type === 'totp' && item.status === 'verified')
+      if (verified) await startChallenge(verified)
+      else setMessage('Signed in. TOTP is optional and can be enabled below.')
+    } catch (error) { setMessage(error instanceof Error ? error.message : 'Could not sign in.') }
+    finally { setBusy(false) }
+  }
+  const signUp = async () => {
+    setBusy(true); setMessage('')
+    try {
+      const result = await supabase.signUp(email, password)
+      setSession(result)
+      setPassword('')
+      setMessage(result ? 'Account created and signed in.' : 'Check your email to confirm the account, then sign in.')
+    } catch (error) { setMessage(error instanceof Error ? error.message : 'Could not create an account.') }
+    finally { setBusy(false) }
+  }
+  const beginEnrollment = async () => {
+    setBusy(true)
+    try {
+      const result = await supabase.enrollTotp()
+      setFactor({ id: result.id, factor_type: 'totp', status: 'unverified' })
+      setEnrollmentSecret(result.totp.secret)
+      const challenge = await supabase.challenge(result.id)
+      setChallengeId(challenge.id)
+      setMessage('Add this TOTP secret to your authenticator app, then verify a code. Keep the secret private.')
+    } catch (error) { setMessage(error instanceof Error ? error.message : 'Could not start TOTP setup.') }
+    finally { setBusy(false) }
+  }
+  const verifyCode = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    if (!factor || !challengeId) return
+    setBusy(true)
+    try { const result = await supabase.verify(factor.id, challengeId, code); setSession(result); setCode(''); setFactor(null); setChallengeId(''); setEnrollmentSecret(''); setMessage('TOTP verified. Supabase now requires the second factor for cloud data access.') }
+    catch (error) { setMessage(error instanceof Error ? error.message : 'That code could not be verified.') }
+    finally { setBusy(false) }
+  }
+  const signOut = async () => { try { await supabase.signOut() } finally { saveSession(null); setSession(null); setFactor(null); setMessage('Signed out. Local vault data is unchanged.') } }
+  const sync = async () => {
+    if (!syncPassphrase || syncPassphrase.length < minimumPassphraseLength) { setMessage(`Use a separate sync passphrase with at least ${minimumPassphraseLength} characters. It is not your Supabase account password.`); return }
+    setBusy(true); setMessage('')
+    try {
+      const hasRemoteKey = await repository.hasRemoteSyncKey()
+      if (hasRemoteKey) {
+        const backup = await repository.exportBackup()
+        const blobUrl = URL.createObjectURL(new Blob([JSON.stringify(backup)], { type: 'application/json' }))
+        const link = document.createElement('a'); link.href = blobUrl; link.download = `budgetwise-before-cloud-sync-${new Date().toISOString().slice(0, 10)}.json`; document.body.append(link); link.click(); link.remove(); window.setTimeout(() => URL.revokeObjectURL(blobUrl), 1_000)
+      }
+      const result = await repository.syncEncryptedData(syncPassphrase)
+      setMessage(result === 'created' ? 'Cloud sync is set up. Encrypted records were uploaded. Your vault unlock passphrase is now the sync passphrase; it remains separate from the Supabase account password.' : 'Encrypted cloud records synced. Your local encrypted backup was downloaded first. Your vault unlock passphrase is now the sync passphrase; it remains separate from the Supabase account password.')
+      setSyncPassphrase('')
+    } catch (error) { setMessage(error instanceof Error ? error.message : 'Could not sync encrypted records.') }
+    finally { setBusy(false) }
+  }
+  const updateSyncPassphrase = async () => {
+    if (!syncPassphrase || syncPassphrase.length < minimumPassphraseLength) { setMessage(`Use at least ${minimumPassphraseLength} characters for the sync passphrase.`); return }
+    setBusy(true)
+    try { await repository.changeSyncPassphrase(syncPassphrase); setSyncPassphrase(''); setMessage('Sync passphrase changed. This device and other devices will need the new passphrase to unlock and sync.') }
+    catch (error) { setMessage(error instanceof Error ? error.message : 'Could not change the sync passphrase.') }
+    finally { setBusy(false) }
+  }
+  return <section className="panel supabase-settings"><div className="eyebrow">OPTIONAL CLOUD ACCOUNT</div><h2>Supabase account</h2><p>Cloud access is optional. Your financial records stay encrypted before they leave this device.</p>{session ? <><div className="cloud-account-row"><strong>{session.user.email ?? 'Signed in'}</strong><button className="secondary-button" onClick={() => void signOut()}>Sign out</button></div>{!factor && <button className="secondary-button totp-button" disabled={busy} onClick={() => void beginEnrollment()}>Set up TOTP 2FA</button>}{enrollmentSecret && <p className="totp-secret"><strong>Authenticator secret:</strong> {enrollmentSecret}</p>}{factor && <form className="totp-verify" onSubmit={(event) => void verifyCode(event)}><label className="form-field"><span>Authenticator code</span><input inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}" maxLength={6} required value={code} onChange={(event) => setCode(event.target.value)} /></label><button className="secondary-button" disabled={busy}>Verify TOTP</button></form>}<label className="form-field sync-passphrase-field"><span>Separate sync passphrase</span><input type="password" autoComplete="new-password" minLength={minimumPassphraseLength} value={syncPassphrase} onChange={(event) => setSyncPassphrase(event.target.value)} /></label><div className="sync-actions"><button className="primary-button" disabled={busy || !!factor} onClick={() => void sync()}>{busy ? 'Working…' : 'Sync encrypted data'}</button><button className="secondary-button" disabled={busy || !!factor} onClick={() => void updateSyncPassphrase()}>Change sync passphrase</button></div></> : <form className="supabase-auth-form" onSubmit={(event) => void signIn(event)}><label className="form-field"><span>Email</span><input type="email" autoComplete="email" required value={email} onChange={(event) => setEmail(event.target.value)} /></label><label className="form-field"><span>Account password</span><input type="password" autoComplete="current-password" required value={password} onChange={(event) => setPassword(event.target.value)} /></label><div className="supabase-auth-actions"><button className="primary-button" disabled={busy}>{busy ? 'Signing in…' : 'Sign in'}</button><button className="secondary-button" type="button" disabled={busy} onClick={() => void signUp()}>Create account</button></div></form>}{message && <p className="security-message" role="status">{message}</p>}</section>
 }
 
 function SecuritySettings({ onChangePassphrase, onLock, onWipe, onRestoreBackup }: { onChangePassphrase: (passphrase: string) => Promise<void>; onLock: () => void; onWipe: () => Promise<void>; onRestoreBackup: (backup: unknown, passphrase: string) => Promise<void> }) {

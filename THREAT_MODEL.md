@@ -21,21 +21,21 @@ Budgetwise is a static, client-side PWA for one user on a device. Financial reco
 | Stored or reflected XSS from local records | Records render through React text nodes. Production CSP disallows inline scripts and inline styles, and allows scripts, styles, workers, images, and connections only from the app’s own origin. Dynamic chart bars use SVG attributes rather than inline style attributes. | A malicious release that is served from the trusted origin can still run as the app. |
 | Framing or content-type confusion | Cloudflare Pages headers set `frame-ancestors 'none'`, `X-Frame-Options: DENY`, and `X-Content-Type-Options: nosniff`. | Other static hosts must be configured to send equivalent response headers. The HTML CSP meta policy cannot enforce `frame-ancestors`. |
 | Reading or changing IndexedDB records | AES-GCM provides authenticated encryption per record with fresh IVs; PBKDF2-SHA-256 uses at least 600,000 iterations and a random salt. Altered records fail authentication. | Encryption does not protect records while unlocked or against a compromised device/browser. IndexedDB record counts and ciphertext sizes remain observable. |
-| Tampering with clear sync metadata | UUID, `updatedAt`, and `deletedAt` are also inside the ciphertext and authenticated as AES-GCM additional data. | The values and their changes remain visible to local storage inspection and to a future sync service. |
+| Tampering with clear sync metadata | UUID, `updatedAt`, and `deletedAt` are also inside the ciphertext and authenticated as AES-GCM additional data. | The values and their changes remain visible to local storage inspection and Supabase. |
 | Theft or interception of a backup file | Backups contain encrypted record payloads and wrapped key metadata, not the passphrase. Restore checks the backup passphrase and authentication tags before replacing local data. | Anyone with the backup and its passphrase can decrypt it. Store the passphrase separately and protect both. |
-| Remote code or network exfiltration | The app has no backend or analytics. CSP `connect-src 'self'` blocks third-party connections from the page. | Hosting or build pipeline compromise can replace trusted static files. Offline mode does not validate the publisher. |
+| Remote code or network exfiltration | Supabase is optional and is the only external origin allowed by CSP. Cloud rows contain AES-GCM ciphertext, IVs, UUIDs, collection/version/sequence and timestamps; the wrapped key uses a separate local sync passphrase. | Hosting or build pipeline compromise can replace trusted static files. Sync metadata and ciphertext size remain visible to Supabase. |
 | A new service worker replacing cached app files | The app prompts before activating a detected update; the update and service worker are same-origin. | Accepting a malicious update from a compromised hosting account can compromise future sessions. |
 | Denial of service via pasted text or backup file | SMS text is limited to 1 MB; backup files are limited to 16 MB in the UI, restore records are capped at 20,000 per collection, and encrypted records are authenticated in batches of 50. | Browser storage exhaustion and resource limits are outside the app’s control. |
 
 ## Content Security Policy
 
-The production HTML includes a CSP meta policy and Cloudflare Pages receives the full policy from `public/_headers`:
+The production HTML includes a CSP meta policy and Cloudflare Pages receives the full policy from `public/_headers`. The only remote origin is the configured Supabase project URL; replace the placeholder in `public/_headers` before deployment:
 
 ```text
-default-src 'self'; base-uri 'self'; object-src 'none'; script-src 'self'; script-src-attr 'none'; style-src 'self'; style-src-attr 'none'; img-src 'self'; font-src 'self'; connect-src 'self'; worker-src 'self'; manifest-src 'self'; form-action 'self'; frame-ancestors 'none'
+default-src 'self'; base-uri 'self'; object-src 'none'; script-src 'self'; script-src-attr 'none'; style-src 'self'; style-src-attr 'none'; img-src 'self'; font-src 'self'; connect-src 'self' https://YOUR_PROJECT_REF.supabase.co; worker-src 'self'; manifest-src 'self'; form-action 'self'; frame-ancestors 'none'
 ```
 
-The policy intentionally has no `unsafe-inline`, `unsafe-eval`, wildcard source, or third-party origin. `frame-ancestors` is delivered as an HTTP header because browsers ignore it in a CSP meta element. Vite development mode does not apply the production policy so its local HMR can work; `vite preview` and Cloudflare Pages use it.
+The policy intentionally has no `unsafe-inline`, `unsafe-eval`, or wildcard source. `frame-ancestors` is delivered as an HTTP header because browsers ignore it in a CSP meta element. Vite development mode does not apply the production policy so its local HMR can work; production builds include the configured project origin and `public/_headers` must match it.
 
 ## Dependency review
 
@@ -49,5 +49,5 @@ The lockfile resolves Vite to 6.4.6, the fixed release for the [2026 Vite dev-se
 - A weak, reused, disclosed, or forgotten passphrase. There is no passphrase recovery.
 - Data visible while the vault is unlocked, including screenshots, clipboard contents, accessibility tooling, or physical observation.
 - The contents of backups if both the backup file and its passphrase are exposed.
-- Automatic synchronization between devices. Data moves only when the user exports and imports a backup.
+- Supabase availability; local encrypted data remains usable when the service is offline.
 - Availability of the hosting service, browser storage, or service worker cache.

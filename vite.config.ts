@@ -1,15 +1,19 @@
-import { defineConfig, type UserConfig } from 'vite'
+import { defineConfig, loadEnv, type UserConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import { VitePWA } from 'vite-plugin-pwa'
 
-const environment = (globalThis as typeof globalThis & { process?: { env?: Record<string, string | undefined> } }).process?.env ?? {}
-const repositoryName = environment.GITHUB_REPOSITORY?.split('/')[1]
-const isUserSite = repositoryName?.endsWith('.github.io') ?? false
-const base = environment.GITHUB_ACTIONS && repositoryName && !isUserSite ? `/${repositoryName}/` : '/'
-const contentSecurityPolicy = "default-src 'self'; base-uri 'self'; object-src 'none'; script-src 'self'; script-src-attr 'none'; style-src 'self'; style-src-attr 'none'; img-src 'self'; font-src 'self'; connect-src 'self'; worker-src 'self'; manifest-src 'self'; form-action 'self'; frame-ancestors 'none'"
+export default defineConfig(({ mode }) => {
+  const processEnv = (globalThis as typeof globalThis & { process?: { env?: Record<string, string | undefined> } }).process?.env ?? {}
+  const environment = { ...processEnv, ...loadEnv(mode, '.', 'VITE_') }
+  const repositoryName = environment.GITHUB_REPOSITORY?.split('/')[1]
+  const isUserSite = repositoryName?.endsWith('.github.io') ?? false
+  const base = environment.GITHUB_ACTIONS && repositoryName && !isUserSite ? `/${repositoryName}/` : '/'
+  let supabaseOrigin = ''
+  try { supabaseOrigin = (environment.VITE_SUPABASE_URL ?? '').match(/^https:\/\/[^/]+/i)?.[0] ?? '' } catch { /* Supabase stays disabled until configured. */ }
+  const contentSecurityPolicy = `default-src 'self'; base-uri 'self'; object-src 'none'; script-src 'self'; script-src-attr 'none'; style-src 'self'; style-src-attr 'none'; img-src 'self'; font-src 'self'; connect-src 'self'${supabaseOrigin ? ` ${supabaseOrigin}` : ''}; worker-src 'self'; manifest-src 'self'; form-action 'self'; frame-ancestors 'none'`
 
-const config: UserConfig & { test: { environment: string; setupFiles: string[]; css: boolean } } = {
-  base,
+  const config: UserConfig & { test: { environment: string; setupFiles: string[]; css: boolean } } = {
+    base,
   plugins: [
     react(),
     {
@@ -44,6 +48,6 @@ const config: UserConfig & { test: { environment: string; setupFiles: string[]; 
     setupFiles: ['./src/test/setup.ts'],
     css: true,
   },
-}
-
-export default defineConfig(config)
+  }
+  return config
+})

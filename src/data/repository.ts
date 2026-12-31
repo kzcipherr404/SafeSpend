@@ -1,5 +1,7 @@
 import { ACCOUNT_NAMES, database, type AccountName, type AccountRecord, type BudgetRecord, type PlanningSettingsRecord, type RecurringBillRecord, type SavingsGoalRecord, type StoredRecord, type TransactionRecord } from './database'
 import { activateVaultKey, createVaultMaterial, decryptRecord, decryptRecordWithKey, encryptRecord, encryptRecordWithKey, isVaultUnlocked, lockVaultKey, recordAdditionalData, unwrapVaultKey, wrapActiveKey, type VaultMetadata } from './crypto'
+import type { EncryptedEnvelope, RemoteWrappedKey } from './supabase'
+import { supabase } from './supabase'
 
 // All IndexedDB reads and writes belong in this module. Application filters run after decryption.
 function assertNgwee(amount: number): void {
@@ -20,8 +22,9 @@ function validateTransaction(record: TransactionRecord): void {
 
 async function seal<T extends object>(record: T): Promise<StoredRecord> {
   const { id, uuid, updatedAt: _updatedAt, deletedAt, ...payload } = record as T & { id?: number; uuid?: string; updatedAt?: string; deletedAt?: string | null }
-  const metadata = { uuid: uuid ?? crypto.randomUUID(), updatedAt: new Date().toISOString(), deletedAt: deletedAt ?? null }
-  const encrypted = await encryptRecord({ ...payload, ...metadata }, recordAdditionalData(metadata.uuid, metadata.updatedAt, metadata.deletedAt))
+  const original = record as T & { updatedAt?: string }
+  const metadata = { uuid: uuid ?? crypto.randomUUID(), updatedAt: original.updatedAt ?? new Date().toISOString(), deletedAt: deletedAt ?? null }
+  const encrypted = await encryptRecord({ ...payload, __budgetwiseLocalId: id, ...metadata }, recordAdditionalData(metadata.uuid, metadata.updatedAt, metadata.deletedAt))
   return { ...(id === undefined ? {} : { id }), ...metadata, ...encrypted }
 }
 
@@ -29,9 +32,20 @@ async function unseal<T>(record: StoredRecord): Promise<T & { id?: number }> {
   if (!record.uuid || !record.updatedAt || record.deletedAt === undefined) throw new Error('Record metadata migration is required before reading this record.')
   const metadata = { uuid: record.uuid, updatedAt: record.updatedAt, deletedAt: record.deletedAt }
   const payload = await decryptRecord<T>(record, recordAdditionalData(metadata.uuid, metadata.updatedAt, metadata.deletedAt))
-  const inner = payload as T & { uuid?: string; updatedAt?: string; deletedAt?: string | null }
+  const inner = payload as T & { uuid?: string; updatedAt?: string; deletedAt?: string | null; __budgetwiseLocalId?: number }
   if (inner.uuid !== metadata.uuid || inner.updatedAt !== metadata.updatedAt || inner.deletedAt !== metadata.deletedAt) throw new Error('Record sync metadata did not authenticate.')
-  return { ...payload, ...(record.id === undefined ? {} : { id: record.id }) }
+  const { __budgetwiseLocalId, ...value } = payload as T & { __budgetwiseLocalId?: number }
+  return { ...value, ...(record.id === undefined && __budgetwiseLocalId === undefined ? {} : { id: record.id ?? __budgetwiseLocalId }) } as T & { id?: number }
+}
+
+async function unsealWithKey<T>(record: StoredRecord, key: CryptoKey): Promise<T & { id?: number }> {
+  if (!record.uuid || !record.updatedAt || record.deletedAt === undefined) throw new Error('Cloud record is missing authenticated sync metadata.')
+  const metadata = { uuid: record.uuid, updatedAt: record.updatedAt, deletedAt: record.deletedAt }
+  const payload = await decryptRecordWithKey<T>(record, key, recordAdditionalData(metadata.uuid, metadata.updatedAt, metadata.deletedAt))
+  const inner = payload as T & { uuid?: string; updatedAt?: string; deletedAt?: string | null; __budgetwiseLocalId?: number }
+  if (inner.uuid !== metadata.uuid || inner.updatedAt !== metadata.updatedAt || inner.deletedAt !== metadata.deletedAt) throw new Error('Cloud record sync metadata did not authenticate.')
+  const { __budgetwiseLocalId, ...value } = payload as T & { __budgetwiseLocalId?: number }
+  return { ...value, ...(record.id === undefined && __budgetwiseLocalId === undefined ? {} : { id: record.id ?? __budgetwiseLocalId }) } as T & { id?: number }
 }
 
 type RecordTable = {
@@ -44,7 +58,11 @@ async function migrateLegacyTable(table: RecordTable): Promise<void> {
   const migrated: StoredRecord[] = []
   for (const record of records) {
     if (record.uuid && record.updatedAt && record.deletedAt !== undefined) {
-      await unseal(record)
+      const payload = await decryptRecord<Record<string, unknown>>(record, recordAdditionalData(record.uuid, record.updatedAt, record.deletedAt))
+      if (!Object.prototype.hasOwnProperty.call(payload, '__budgetwiseLocalId')) {
+        const value = await unseal<Record<string, unknown>>(record)
+        migrated.push(await seal({ ...value, uuid: record.uuid, updatedAt: record.updatedAt, deletedAt: record.deletedAt }))
+      }
       continue
     }
     const payload = await decryptRecord<Record<string, unknown>>(record)
@@ -63,11 +81,34 @@ async function softDelete(table: { get(id: number): Promise<StoredRecord | undef
   const stored = await table.get(id)
   if (!stored) return
   const record = await unseal<Record<string, unknown>>(stored)
-  await table.put(await seal({ ...record, id, deletedAt: new Date().toISOString() }))
+  const now = new Date().toISOString()
+  await table.put(await seal({ ...record, id, updatedAt: now, deletedAt: now }))
 }
 
 async function encryptCollection<T extends object>(records: T[]): Promise<StoredRecord[]> {
   return Promise.all(records.map((record) => seal(record)))
+}
+
+function mergeRecords(records: Array<Record<string, unknown>>): Array<Record<string, unknown>> {
+  const merged = new Map<string, Record<string, unknown>>()
+  for (const item of records) {
+    if (typeof item.uuid !== 'string') continue
+    const current = merged.get(item.uuid)
+    if (!current || String(item.updatedAt ?? '') >= String(current.updatedAt ?? '')) merged.set(item.uuid, item)
+  }
+  return [...merged.values()].sort((left, right) => String(left.updatedAt ?? '').localeCompare(String(right.updatedAt ?? '')))
+}
+
+function remapAccountId(id: unknown, names: Map<number, string>, ids: Map<string, number>): unknown {
+  return typeof id === 'number' ? ids.get(names.get(id) ?? '') ?? id : id
+}
+
+function remapTransaction(record: Record<string, unknown>, names: Map<number, string>, ids: Map<string, number>): Record<string, unknown> {
+  return { ...record, accountId: remapAccountId(record.accountId, names, ids), ...(record.toAccountId === undefined ? {} : { toAccountId: remapAccountId(record.toAccountId, names, ids) }) }
+}
+
+function remapAccountItem(record: Record<string, unknown>, names: Map<number, string>, ids: Map<string, number>): Record<string, unknown> {
+  return { ...record, accountId: remapAccountId(record.accountId, names, ids) }
 }
 
 export interface SecurityStatus {
@@ -206,6 +247,141 @@ export const repository = {
     await database.vault.put(metadata)
   },
 
+  async saveSyncPassphrase(passphrase: string): Promise<RemoteWrappedKey> {
+    requireUnlocked()
+    const metadata = await wrapActiveKey(passphrase)
+    await database.vault.put(metadata)
+    return { version: metadata.version, salt: metadata.salt, iterations: metadata.iterations, iv: metadata.wrappedIv, ciphertext: metadata.wrappedKey }
+  },
+
+  async hasRemoteSyncKey(): Promise<boolean> {
+    return Boolean(await supabase.getWrappedKey())
+  },
+
+  async syncEncryptedData(passphrase: string): Promise<'created' | 'merged'> {
+    requireUnlocked()
+    const remoteKey = await supabase.getWrappedKey()
+    if (!remoteKey) {
+      const wrapped = await this.saveSyncPassphrase(passphrase)
+      await supabase.putWrappedKey(wrapped)
+      await supabase.putEncryptedRecords(await this.encryptedSyncSnapshot())
+      return 'created'
+    }
+    const records = await supabase.getEncryptedRecords()
+    await this.mergeRemoteSync(passphrase, remoteKey, records)
+    await supabase.putEncryptedRecords(await this.encryptedSyncSnapshot())
+    return 'merged'
+  },
+
+  async changeSyncPassphrase(passphrase: string): Promise<void> {
+    const wrapped = await this.saveSyncPassphrase(passphrase)
+    await supabase.putWrappedKey(wrapped)
+  },
+
+  async adoptSyncPassphrase(passphrase: string, remote: RemoteWrappedKey): Promise<void> {
+    const metadata: VaultMetadata = { id: 'main', version: remote.version as 1, salt: remote.salt, iterations: remote.iterations, wrappedIv: remote.iv, wrappedKey: remote.ciphertext }
+    const unwrapped = await unwrapVaultKey(passphrase, metadata)
+    activateVaultKey(unwrapped.key, unwrapped.rawKey)
+    await database.vault.put(metadata)
+  },
+
+  async encryptedSyncSnapshot(): Promise<Array<Omit<EncryptedEnvelope, 'server_sequence'>>> {
+    requireUnlocked()
+    const collections = [
+      ['accounts', database.accounts], ['transactions', database.transactions], ['budgets', database.budgets],
+      ['recurringBills', database.recurringBills], ['savingsGoals', database.savingsGoals], ['planning', database.planning],
+    ] as const
+    const output: Array<Omit<EncryptedEnvelope, 'server_sequence'>> = []
+    for (const [collection, table] of collections) {
+      for (const record of await table.toArray()) {
+        if (!record.uuid || !record.updatedAt || record.deletedAt === undefined) throw new Error('A record needs migration before it can sync.')
+        await unseal(record)
+        output.push({ id: record.uuid, collection, version: 1, iv: record.iv, ciphertext: record.ciphertext, updated_at: record.updatedAt, deleted_at: record.deletedAt })
+      }
+    }
+    return output
+  },
+
+  async replaceFromEncryptedSync(rows: EncryptedEnvelope[]): Promise<void> {
+    requireUnlocked()
+    if (rows.length > 20_000) throw new Error('The cloud account has too many records to sync at once.')
+    const names = ['accounts', 'transactions', 'budgets', 'recurringBills', 'savingsGoals', 'planning'] as const
+    const tables = { accounts: database.accounts, transactions: database.transactions, budgets: database.budgets, recurringBills: database.recurringBills, savingsGoals: database.savingsGoals, planning: database.planning }
+    const grouped: Record<(typeof names)[number], StoredRecord[]> = { accounts: [], transactions: [], budgets: [], recurringBills: [], savingsGoals: [], planning: [] }
+    const seen = new Set<string>()
+    for (const row of rows) {
+      if (!names.includes(row.collection as (typeof names)[number]) || !/^[0-9a-f-]{36}$/i.test(row.id) || seen.has(row.id) || row.version !== 1 || typeof row.iv !== 'string' || typeof row.ciphertext !== 'string' || !Number.isFinite(Date.parse(row.updated_at)) || (row.deleted_at !== null && !Number.isFinite(Date.parse(row.deleted_at)))) throw new Error('Cloud sync returned a malformed encrypted record.')
+      seen.add(row.id)
+      const stored: StoredRecord = { uuid: row.id, updatedAt: row.updated_at, deletedAt: row.deleted_at, iv: row.iv, ciphertext: row.ciphertext }
+      const clear = await unseal<Record<string, unknown>>(stored)
+      const localId = clear.id
+      const encrypted = await seal({ ...clear, id: localId, uuid: row.id, updatedAt: row.updated_at, deletedAt: row.deleted_at })
+      grouped[row.collection as (typeof names)[number]].push(encrypted)
+    }
+    await database.transaction('rw', Object.values(tables), async () => {
+      for (const name of names) {
+        const table = tables[name]
+        await table.clear()
+        if (grouped[name].length) await table.bulkPut(grouped[name])
+      }
+    })
+  },
+
+  async mergeRemoteSync(passphrase: string, remoteKey: RemoteWrappedKey, remoteRows: EncryptedEnvelope[]): Promise<void> {
+    requireUnlocked()
+    const names = ['accounts', 'transactions', 'budgets', 'recurringBills', 'savingsGoals', 'planning'] as const
+    const tables = { accounts: database.accounts, transactions: database.transactions, budgets: database.budgets, recurringBills: database.recurringBills, savingsGoals: database.savingsGoals, planning: database.planning }
+    type Collection = (typeof names)[number]
+    const local: Record<Collection, Array<Record<string, unknown>>> = { accounts: [], transactions: [], budgets: [], recurringBills: [], savingsGoals: [], planning: [] }
+    const accountNamesById: Record<Collection, Map<number, string>> = { accounts: new Map(), transactions: new Map(), budgets: new Map(), recurringBills: new Map(), savingsGoals: new Map(), planning: new Map() }
+    for (const name of names) {
+      const rows = await tables[name].toArray()
+      local[name] = await Promise.all(rows.map(async (row) => await unseal<Record<string, unknown>>(row) as Record<string, unknown>))
+      if (name === 'accounts') for (const account of local.accounts) if (typeof account.id === 'number' && typeof account.name === 'string') accountNamesById.accounts.set(account.id, account.name)
+    }
+    const metadata: VaultMetadata = { id: 'main', version: remoteKey.version as 1, salt: remoteKey.salt, iterations: remoteKey.iterations, wrappedIv: remoteKey.iv, wrappedKey: remoteKey.ciphertext }
+    const remoteDataKey = await unwrapVaultKey(passphrase, metadata)
+    const remote: Record<Collection, Array<Record<string, unknown>>> = { accounts: [], transactions: [], budgets: [], recurringBills: [], savingsGoals: [], planning: [] }
+    for (const row of remoteRows) {
+      if (!names.includes(row.collection as Collection)) throw new Error('Cloud sync returned an unknown record collection.')
+      const stored: StoredRecord = { uuid: row.id, updatedAt: row.updated_at, deletedAt: row.deleted_at, iv: row.iv, ciphertext: row.ciphertext }
+      remote[row.collection as Collection].push(await unsealWithKey<Record<string, unknown>>(stored, remoteDataKey.key) as Record<string, unknown>)
+    }
+    activateVaultKey(remoteDataKey.key, remoteDataKey.rawKey)
+    const remoteAccountNames = new Map<number, string>()
+    for (const account of remote.accounts) if (typeof account.id === 'number' && typeof account.name === 'string') remoteAccountNames.set(account.id, account.name)
+    const accountIds = new Map<string, number>(ACCOUNT_NAMES.map((name, index) => [name, index + 1]))
+    const localHasUserRecords = names.some((name) => name !== 'accounts' && local[name].length > 0)
+    const accountLatest = [...local.accounts, ...remote.accounts].reduce((latest, item) => {
+      if (typeof item.name !== 'string') return latest
+      const old = latest.get(item.name)
+      const localSeedOnly = !localHasUserRecords && local.accounts.some((account) => account.name === item.name && account.uuid === item.uuid)
+      const preferCloudBalance = old && local.accounts.some((account) => account.uuid === old.uuid) && remote.accounts.some((account) => account.uuid === item.uuid) && old.openingBalanceNgwee === 0 && typeof item.openingBalanceNgwee === 'number' && item.openingBalanceNgwee > 0
+      if (!old || preferCloudBalance || (localSeedOnly && remote.accounts.some((account) => account.name === item.name)) || String(item.updatedAt) > String(old.updatedAt)) latest.set(item.name, item)
+      return latest
+    }, new Map<string, Record<string, unknown>>())
+    const merged: Record<Collection, Array<Record<string, unknown>>> = {
+      accounts: [...accountLatest.values()].map((item) => ({ ...item, id: accountIds.get(String(item.name)) ?? item.id })),
+      transactions: mergeRecords([...local.transactions.map((item) => remapTransaction(item, accountNamesById.accounts, accountIds)), ...remote.transactions.map((item) => remapTransaction(item, remoteAccountNames, accountIds))]),
+      budgets: mergeRecords([...local.budgets, ...remote.budgets]),
+      recurringBills: mergeRecords([...local.recurringBills.map((item) => remapAccountItem(item, accountNamesById.accounts, accountIds)), ...remote.recurringBills.map((item) => remapAccountItem(item, remoteAccountNames, accountIds))]),
+      savingsGoals: mergeRecords([...local.savingsGoals, ...remote.savingsGoals]),
+      planning: mergeRecords([...local.planning, ...remote.planning]).slice(-1),
+    }
+    const sealed: Record<Collection, StoredRecord[]> = { accounts: [], transactions: [], budgets: [], recurringBills: [], savingsGoals: [], planning: [] }
+    for (const name of names) {
+      const values = merged[name].map((item, index) => ({ ...item, id: name === 'accounts' ? item.id : name === 'planning' ? 1 : index + 1 }))
+      sealed[name] = await Promise.all(values.map((item) => seal(item)))
+    }
+    await database.transaction('rw', [...Object.values(tables), database.vault], async () => {
+      for (const name of names) {
+        await tables[name].clear()
+        if (sealed[name].length) await tables[name].bulkPut(sealed[name])
+      }
+      await database.vault.put(metadata)
+    })
+  },
+
   async wipeAllData(): Promise<void> {
     try {
       await database.transaction('rw', [database.accounts, database.transactions, database.budgets, database.recurringBills, database.savingsGoals, database.planning, database.vault], async () => {
@@ -294,7 +470,7 @@ export const repository = {
     assertNgwee(openingBalanceNgwee)
     const account = await this.listAccounts().then((records) => records.find((record) => record.id === id))
     if (!account) throw new Error('Account not found.')
-    const encrypted = await seal({ ...account, name, openingBalanceNgwee })
+    const encrypted = await seal({ ...account, name, openingBalanceNgwee, updatedAt: new Date().toISOString() })
     await database.accounts.put({ ...encrypted, id })
     return 1
   },
@@ -322,7 +498,9 @@ export const repository = {
   async updateTransaction(id: number, record: TransactionRecord): Promise<number | undefined> {
     requireUnlocked()
     validateTransaction(record)
-    const encrypted = await seal({ ...record, id })
+    const prior = await database.transactions.get(id)
+    const previous = prior ? await unseal<TransactionRecord>(prior) : null
+    const encrypted = await seal({ ...record, id, uuid: previous?.uuid, updatedAt: new Date().toISOString(), deletedAt: null })
     await database.transactions.put(encrypted)
     return id
   },
@@ -348,7 +526,9 @@ export const repository = {
   async updateBudget(id: number, record: BudgetRecord): Promise<void> {
     requireUnlocked()
     assertNgwee(record.limitNgwee)
-    await database.budgets.put({ ...await seal({ ...record, id }), id })
+    const prior = await database.budgets.get(id)
+    const previous = prior ? await unseal<BudgetRecord>(prior) : null
+    await database.budgets.put({ ...await seal({ ...record, id, uuid: previous?.uuid, updatedAt: new Date().toISOString(), deletedAt: null }), id })
   },
 
   async deleteBudget(id: number): Promise<void> {
@@ -371,7 +551,9 @@ export const repository = {
   async updateRecurringBill(id: number, record: RecurringBillRecord): Promise<void> {
     requireUnlocked()
     assertNgwee(record.amountNgwee)
-    await database.recurringBills.put({ ...await seal({ ...record, id }), id })
+    const prior = await database.recurringBills.get(id)
+    const previous = prior ? await unseal<RecurringBillRecord>(prior) : null
+    await database.recurringBills.put({ ...await seal({ ...record, id, uuid: previous?.uuid, updatedAt: new Date().toISOString(), deletedAt: null }), id })
   },
 
   async deleteRecurringBill(id: number): Promise<void> {
@@ -398,7 +580,9 @@ export const repository = {
     assertNgwee(record.targetNgwee)
     assertNgwee(record.savedNgwee)
     assertNgwee(record.setAsideNgwee)
-    await database.savingsGoals.put({ ...await seal({ ...record, id }), id })
+    const prior = await database.savingsGoals.get(id)
+    const previous = prior ? await unseal<SavingsGoalRecord>(prior) : null
+    await database.savingsGoals.put({ ...await seal({ ...record, id, uuid: previous?.uuid, updatedAt: new Date().toISOString(), deletedAt: null }), id })
   },
 
   async deleteSavingsGoal(id: number): Promise<void> {
@@ -417,6 +601,6 @@ export const repository = {
     if (nextIncomeDate && !/^\d{4}-\d{2}-\d{2}$/.test(nextIncomeDate)) throw new RangeError('Choose a valid next income date.')
     const existing = await database.planning.get(1)
     const current = existing ? await unseal<PlanningSettingsRecord>(existing) : null
-    await database.planning.put({ ...await seal({ ...current, id: 1, nextIncomeDate, deletedAt: null }), id: 1 })
+    await database.planning.put({ ...await seal({ ...current, id: 1, uuid: current?.uuid, updatedAt: new Date().toISOString(), nextIncomeDate, deletedAt: null }), id: 1 })
   },
 }
